@@ -29,12 +29,8 @@ class DriveService(
     private val selected = MutableStateFlow(preferences.getString("active_id", null))
     private val sync = ProgressSync(db, clock) { owner -> preferences.getBoolean(listKey(owner.substringBefore(':')), false) }
     private val fullSync = FullSyncQueue(preferences)
-    private val downloader = BookDownloader(repository, File(context.filesDir, "cloud-downloads")) { owner, hash, action ->
-        sync.withBookLock(owner, hash) {
-            check(db.drive().isDeleted(owner, hash) == 0) { "该书已从云端删除，请刷新目录" }
-            action()
-        }
-    }
+    private val pendingDeletions = PendingBookDeletions(preferences)
+    private val downloader = BookDownloader(repository, File(context.filesDir, "cloud-downloads"), sync::withBookLock)
     private val refreshLock = Mutex()
     private var loop: Job? = null
     @Volatile private var generation = 0L
@@ -119,33 +115,74 @@ class DriveService(
         }
         return identity
     }
+    internal fun pendingBookDeletion(owner: String, hash: String) = pendingDeletions.get(owner, hash)
+
     /** Called only after an explicit per-book confirmation, never by the refresh/sync loop.
      *  [keepLocal] removes only the cloud copy; the local book then stays local-only so refresh won't re-upload it. */
-    suspend fun deleteBook(hash: String, owner: String, entry: RemoteEntry? = null, keepLocal: Boolean = false) {
+    internal suspend fun deleteBook(
+        hash: String, owner: String, entry: RemoteEntry? = null, keepLocal: Boolean = false,
+        expectedRetry: PendingBookDeletion? = null,
+    ) {
         DriveClient.checkHash(hash)
         val s = session()
         check(s.connection.ownerKey == owner && (entry == null || entry.ownerKey == owner)) { "账号已切换，请重新打开书籍菜单" }
+        require(entry == null || (entry.kind == "file" && entry.hash == hash)) { "云端条目与所选书籍不一致" }
         handled(s) {
             val identity = validate(s)
             check("book-delete-v1" in identity.capabilities) { "云盘尚未支持书籍删除接口，本机副本已保留" }
             check(identity.canDeleteBooks) { "此设备尚未获得云端删除权限，请在云盘重新授权" }
             sync.withBookLock(owner, hash) {
                 guard(s)
-                // Repeating after a lost response targets the same immutable book content.
-                val requestId = UUID.nameUUIDFromBytes("book-delete-v1:$owner:$hash:${entry?.id.orEmpty()}:${entry?.version.orEmpty()}".toByteArray(Charsets.UTF_8)).toString()
-                val receipt = s.client.deleteBook(hash, requestId, entry)
+                val pending = pendingDeletions.get(owner, hash)
+                check(expectedRetry == null || (entry == null && pending == expectedRetry)) { "上一次删除待办已变化，请重新打开书籍菜单" }
+                val action = when {
+                    entry != null -> PendingBookDeletion(BookDeletionTarget(entry.id, entry.version), keepLocal)
+                    pending != null -> pending
+                    else -> PendingBookDeletion(resolveDeletionTarget(s, identity, hash), keepLocal)
+                }
+                val target = action.target
+                val retrying = pending?.target == target || db.drive().entry(owner, target.fileId)?.deleted == true
+                val requestId = UUID.nameUUIDFromBytes("book-delete-v1:$owner:$hash:${target.fileId}:${target.version}".toByteArray(Charsets.UTF_8)).toString()
+                if (pending != action) pendingDeletions.save(owner, hash, action)
+                guard(s)
+                val receipt = try { s.client.deleteBook(hash, requestId, target) }
+                catch (e: DriveException) {
+                    if (e.status in setOf(400, 403, 404, 409, 410, 412, 422)) pendingDeletions.complete(owner, hash)
+                    throw e
+                }
+                // An old receipt can be replayed after another device restores the same content.
+                if (retrying && identity.canListBooks) refreshCloudBooks(s, identity)
                 // A committed remote deletion must be recorded even if the screen/account changes.
                 withContext(NonCancellable) {
-                    recordBookDeletion(db, owner, hash, java.time.Instant.parse(receipt.deletedAt).toEpochMilli())
-                    if (keepLocal) db.drive().putLocalOnly(LocalOnlyBook(owner, hash))
-                    else repository.book(hash, owner)?.let { book ->
+                    val hasReplacement = db.withTransaction {
+                        val found = db.drive().hasOtherCloudFile(owner, hash, target.fileId, target.version)
+                        if (found) db.drive().markCloudFileDeleted(owner, target.fileId, target.version)
+                        else recordBookDeletion(db, owner, hash, java.time.Instant.parse(receipt.deletedAt).toEpochMilli())
+                        found
+                    }
+                    pendingDeletions.complete(owner, hash)
+                    check(!hasReplacement) { "上一次删除已确认，云端已有同内容的新文件。本机副本已保留，请重新选择书籍后删除" }
+                    if (!action.keepLocal) repository.book(hash, owner)?.let { book ->
                         try { repository.remove(book, owner) }
                         catch (e: Exception) { throw java.io.IOException("云端书籍及进度已删除，本机副本未移除，请选择“仅移除本地副本”重试", e) }
                     }
                 }
-                if (selected.value == s.connection.id) status.value = if (keepLocal) "已移除云端副本，本地副本保留" else "已删除本地副本、云端书籍及对应进度文件"
+                if (selected.value == s.connection.id) status.value = if (action.keepLocal) "已移除云端副本，本地副本保留" else "已删除本地副本、云端书籍及对应进度文件"
             }
         }
+    }
+    private suspend fun resolveDeletionTarget(s: DriveSession, identity: DriveIdentity, hash: String): BookDeletionTarget {
+        val owner = s.connection.ownerKey
+        val listed = refreshCloudBooks(s, identity)
+        val matches = listed?.filter { it.hash == hash } ?: db.drive().cloudFiles(owner, hash)
+        check(listed != null || matches.isNotEmpty()) { "请先刷新书籍所在的云盘目录，再删除云端副本" }
+        if (matches.isEmpty()) throw DriveException(404, "book_not_found")
+        if (matches.size > 1) throw DriveException(409, "book_ambiguous")
+        val entry = matches.single()
+        guard(s)
+        val current = if (listed == null) s.client.file(owner, entry.id) else entry
+        check(current.hash == hash) { "云端书籍已变化，请刷新后重试" }
+        return BookDeletionTarget(current.id, current.version)
     }
     /** Menu setting only; the actual upload happens on the next manual refresh of the cloud page. */
     suspend fun setLocalOnly(owner: String, hash: String, localOnly: Boolean) {
@@ -153,8 +190,8 @@ class DriveService(
         if (localOnly) db.drive().putLocalOnly(LocalOnlyBook(owner, hash)) else db.drive().removeLocalOnly(owner, hash)
     }
     private fun listKey(id: String) = "book_list_${id}"
-    private suspend fun refreshCloudBooks(s: DriveSession, identity: DriveIdentity) {
-        if (!identity.canListBooks) { preferences.edit().putBoolean(listKey(s.connection.id), false).apply(); return }
+    private suspend fun refreshCloudBooks(s: DriveSession, identity: DriveIdentity): List<RemoteEntry>? {
+        if (!identity.canListBooks) { preferences.edit().putBoolean(listKey(s.connection.id), false).apply(); return null }
         var restart = 0
         while (true) {
             try {
@@ -169,11 +206,12 @@ class DriveService(
                 } while (cursor != null)
                 guard(s)
                 db.withTransaction {
+                    guard(s)
                     db.drive().markAllFilesOld(s.connection.ownerKey)
                     db.drive().putEntries(all)
                 }
                 preferences.edit().putBoolean(listKey(s.connection.id), true).apply()
-                return
+                return all
             } catch (e: DriveException) {
                 if (e.status == 409 && e.code == "cursor_expired" && restart++ == 0) continue
                 throw e

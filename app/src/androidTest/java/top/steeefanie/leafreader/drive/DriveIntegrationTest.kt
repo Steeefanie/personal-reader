@@ -28,7 +28,7 @@ private class IsolatedContext(base: Context) : ContextWrapper(base) {
 
 private class MockDrive : DriveTransport {
     data class State(var data: Exchange, var version: Int)
-    data class Request(val method: String, val path: String, val token: String)
+    data class Request(val method: String, val path: String, val token: String, val fileId: String?, val requestId: String?, val ifMatch: String?)
     val states = mutableMapOf<String, State>()
     val calls = mutableListOf<Request>()
     var onPut: (suspend () -> Unit)? = null
@@ -50,13 +50,18 @@ private class MockDrive : DriveTransport {
     var onDelete: (suspend () -> Unit)? = null
     val deleted = mutableSetOf<String>()
     val files = mutableMapOf<String,ByteArray>()
+    val fileIds = mutableMapOf<String, String>()
+    private val deletionReceipts = mutableMapOf<Pair<String, String>, Pair<String, String>>()
+    private fun fileId(key: String) = fileIds[key] ?: "file-${key.substringAfter(':')}"
+    var onMetadata: (suspend () -> Unit)? = null
     var onContent: (suspend () -> Unit)? = null
     fun response(status: Int, data: String, headers: Map<String, String> = emptyMap()) = WireResponse(status, headers, ByteArrayInputStream(data.toByteArray()))
     fun identity(user: String) = DriveIdentity(user, user, "user", "device-$user", "设备", "root-$user")
     override suspend fun request(method: String, url: String, headers: Map<String, String>, body: ByteArray?): WireResponse {
         val uri = URI(url); val path = uri.path.removePrefix("/api/reader/v1")
         val user = headers["Authorization"].orEmpty().removePrefix("Bearer token-")
-        calls += Request(method, path, user)
+        val selectedFile = uri.query?.takeIf { it.startsWith("file_id=") }?.removePrefix("file_id=")
+        calls += Request(method, path, user, selectedFile, headers["Idempotency-Key"], headers["If-Match"])
         if (revoked) return response(401, """{"error":{"code":"device_revoked"}}""")
         if (unavailable) return response(503, """{"error":{"code":"temporarily_unavailable"}}""")
         if (path == "/me") return response(200, JSONObject().put("api_version", 1).put("progress_schema_versions", JSONArray().put(1))
@@ -67,7 +72,7 @@ private class MockDrive : DriveTransport {
         if(path=="/books" && method=="GET") {
             val entries=JSONArray()
             files.filterKeys {it.startsWith("$user:")}.forEach {(key,bytes)->
-                val h=key.substringAfter(':');entries.put(JSONObject().put("id","file-$h").put("parent_id","root-$user").put("kind","file")
+                val h=key.substringAfter(':');entries.put(JSONObject().put("id",fileId(key)).put("parent_id","root-$user").put("kind","file")
                     .put("name","上传测试.epub").put("format","epub").put("content_sha256",h).put("size",bytes.size)
                     .put("content_version","content-v1").put("modified_at","2026-11-08T01:00:00Z"))
             }
@@ -84,13 +89,16 @@ private class MockDrive : DriveTransport {
         }
         if(method=="GET" && path.startsWith("/files/")) {
             val id=path.removePrefix("/files/").substringBefore('/')
-            val hash=id.removePrefix("file-");val key="$user:$hash"
-            if(key in deleted)return response(410,"""{"error":{"code":"book_deleted"}}""")
-            val bytes=files[key] ?: return response(404,"""{"error":{"code":"not_found"}}""")
+            val key = files.keys.firstOrNull { it.startsWith("$user:") && fileId(it) == id } ?: "$user:${id.removePrefix("file-")}"
+            val hash = key.substringAfter(':')
+            if (id != fileId(key)) return response(404, """{"error":{"code":"not_found"}}""")
+            val bytes = files[key] ?: return if (key in deleted) response(410, """{"error":{"code":"book_deleted"}}""")
+                else response(404, """{"error":{"code":"not_found"}}""")
             if(path.endsWith("/content")) {
                 onContent?.let {onContent=null;it()}
                 return WireResponse(200,mapOf("ETag" to "\"content-v1\"","Content-Length" to bytes.size.toString()),ByteArrayInputStream(bytes))
             }
+            onMetadata?.let { onMetadata = null; it() }
             return response(200,JSONObject().put("id",id).put("parent_id","root-$user").put("kind","file")
                 .put("name","下载测试.epub").put("format","epub").put("content_sha256",hash).put("size",bytes.size)
                 .put("content_version","content-v1").put("modified_at","2026-11-07T01:00:00Z").toString())
@@ -99,10 +107,19 @@ private class MockDrive : DriveTransport {
             if(!deletionCapability)return response(404,"""{"error":{"code":"not_found"}}""")
             if(!deletionPermission)return response(403,"""{"error":{"code":"delete_forbidden"}}""")
             val hash=path.substringAfterLast('/');val key="$user:$hash"
-            deleted+=key;states.remove(key);files.remove(key)
-            onDelete?.let {onDelete=null;it()}
-            if(loseDeletionResponse){loseDeletionResponse=false;throw java.io.IOException("Lost deletion response")}
-            return response(200,JSONObject().put("book_hash",hash).put("file_id","file-$hash").put("book_file_deleted",true)
+            val receiptKey = user to checkNotNull(headers["Idempotency-Key"])
+            val previous = deletionReceipts[receiptKey]
+            if (previous != null) {
+                if (previous != (hash to selectedFile)) return response(409, """{"error":{"code":"idempotency_conflict"}}""")
+            } else {
+                if (key !in files || selectedFile != fileId(key)) return response(404, """{"error":{"code":"book_not_found"}}""")
+                if (headers["If-Match"] != "\"content-v1\"") return response(412, """{"error":{"code":"book_changed"}}""")
+                deletionReceipts[receiptKey] = hash to fileId(key)
+                deleted+=key;states.remove(key);files.remove(key)
+                onDelete?.let {onDelete=null;it()}
+                if(loseDeletionResponse){loseDeletionResponse=false;throw java.io.IOException("Lost deletion response")}
+            }
+            return response(200,JSONObject().put("book_hash",hash).put("file_id",selectedFile).put("book_file_deleted",true)
                 .put("progress_file_deleted",!partialDeletionReceipt).put("deleted_at","2026-11-07T02:03:04Z").toString())
         }
         if (path == "/progress") {
@@ -149,6 +166,8 @@ class DriveIntegrationTest {
     private fun position(page: Int, time: Long) = Progress(hash, "epub", """{"href":"c.xhtml","type":"application/xhtml+xml","locations":{"position":$page}}""", time)
     private fun connection() = DriveConnection("connection", "https://unit.example", "u1", "u1", "user", "device-u1", "设备", "root-u1")
     private fun database() = Room.inMemoryDatabaseBuilder(base, ReaderDatabase::class.java).build()
+    private fun cloudEntry(c: DriveConnection, hash: String) = RemoteEntry(c.ownerKey, "file-$hash", c.rootId, "file", "删除测试.epub",
+        format = "epub", hash = hash, version = "content-v1")
 
     private suspend fun cachedBook(repository:Repository,owner:String):Book {
         val book=Book(hash,"删除测试","epub","delete-${UUID.randomUUID()}.epub",1)
@@ -203,12 +222,13 @@ class DriveIntegrationTest {
             mock.deletionCapability=true;mock.deletionPermission=true
             val c=service.bind("https://unit.example",BindingPoll("approved",token="token-u1",identity=mock.identity("u1")))
             val book=cachedBook(repository,c.ownerKey)
+            mock.files["u1:$hash"] = repository.file(book).readBytes()
             val other="b".repeat(64)
             db.drive().grant(BookAccess("another-account",hash))
             mock.states["u1:$hash"]=MockDrive.State(Exchange(listOf(position(2,100)),emptyList()),1)
             mock.states["u1:$other"]=MockDrive.State(BookState.empty,1)
             try {
-                service.deleteBook(hash,c.ownerKey)
+                service.deleteBook(hash,c.ownerKey,cloudEntry(c,hash))
                 assertNull(repository.book(hash,c.ownerKey));assertNotNull(repository.book(hash,"another-account"))
                 assertTrue(repository.file(book).exists());assertEquals(1,db.drive().isDeleted(c.ownerKey,hash))
                 assertNull(mock.states["u1:$hash"]);assertNotNull(mock.states["u1:$other"])
@@ -224,6 +244,8 @@ class DriveIntegrationTest {
             mock.deletionCapability=true;mock.deletionPermission=true;mock.loseDeletionResponse=true
             val c=service.bind("https://unit.example",BindingPoll("approved",token="token-u1",identity=mock.identity("u1")))
             val book=cachedBook(repository,c.ownerKey)
+            mock.files["u1:$hash"] = repository.file(book).readBytes()
+            db.drive().putEntries(listOf(cloudEntry(c, hash)))
             try {
                 try{service.deleteBook(hash,c.ownerKey);fail()}catch(_:java.io.IOException){}
                 assertTrue(repository.file(book).exists());assertNotNull(repository.book(hash,c.ownerKey))
@@ -231,9 +253,67 @@ class DriveIntegrationTest {
                 assertEquals(1,db.drive().isDeleted(c.ownerKey,hash));assertFalse(db.drive().state(c.ownerKey,hash)!!.dirty)
                 repository.saveBookmark(Bookmark(hash,"offline","epub","离线记录",position(1,1).locator,200),c.ownerKey)
                 service.synchronize();assertTrue(mock.calls.none {it.method=="PUT"})
-                service.deleteBook(hash,c.ownerKey)
+                assertTrue(db.drive().cloudFiles(c.ownerKey, hash).isEmpty())
+                val pending = requireNotNull(service.pendingBookDeletion(c.ownerKey, hash))
+                assertFalse(pending.keepLocal)
+                service.deleteBook(hash,c.ownerKey,expectedRetry=pending)
+                assertNull(service.pendingBookDeletion(c.ownerKey, hash))
                 assertNull(repository.book(hash,c.ownerKey));assertFalse(repository.file(book).exists())
+                val requests = mock.calls.filter { it.method == "DELETE" }
+                assertEquals(2, requests.size)
+                assertEquals(requests.first(), requests.last())
+                assertEquals("file-$hash", requests.first().fileId)
+                assertEquals("\"content-v1\"", requests.first().ifMatch)
             }finally{repository.file(book).delete()}
+        }
+    }
+    @Test fun libraryDeletionRetriesOriginalFileThenDeletesRestoredFileWithNewKey() = runBlocking {
+        service { service, repository, db, mock ->
+            mock.deletionCapability = true
+            mock.deletionPermission = true
+            mock.listCapability = true
+            val c = service.bind("https://unit.example", BindingPoll("approved", token = "token-u1", identity = mock.identity("u1")))
+            val owner = c.ownerKey
+            val book = cachedBook(repository, owner)
+            val bytes = repository.file(book).readBytes()
+            val key = "u1:$hash"
+            mock.files[key] = bytes
+            mock.loseDeletionResponse = true
+            try {
+                val lostResponse = runCatching { service.deleteBook(hash, owner) }.exceptionOrNull()
+                assertTrue(lostResponse is java.io.IOException)
+                assertNotNull(repository.book(hash, owner))
+                assertNull(mock.files[key])
+
+                val restoredId = "restored-$hash"
+                mock.fileIds[key] = restoredId
+                mock.files[key] = bytes
+                mock.deleted.remove(key)
+                val pending = requireNotNull(service.pendingBookDeletion(owner, hash))
+                val retry = runCatching { service.deleteBook(hash, owner, expectedRetry = pending) }.exceptionOrNull()
+                assertTrue(retry is IllegalStateException && retry.message.orEmpty().contains("云端已有同内容的新文件"))
+                assertNotNull(repository.book(hash, owner))
+                assertEquals(restoredId, db.drive().cloudFiles(owner, hash).single().id)
+                assertEquals(0, db.drive().isDeleted(owner, hash))
+                assertNotNull(mock.files[key])
+                val staleRetry = runCatching { service.deleteBook(hash, owner, expectedRetry = pending) }.exceptionOrNull()
+                assertTrue(staleRetry is IllegalStateException)
+                assertNotNull(mock.files[key])
+
+                service.deleteBook(hash, owner)
+                val requests = mock.calls.filter { it.method == "DELETE" }
+                assertEquals(3, requests.size)
+                assertEquals(requests[0], requests[1])
+                assertEquals(listOf("file-$hash", "file-$hash", restoredId), requests.map { it.fileId })
+                assertNotEquals(requests[0].requestId, requests[2].requestId)
+                assertTrue(requests.all { it.ifMatch == "\"content-v1\"" })
+                assertNull(mock.files[key])
+                assertEquals(1, db.drive().isDeleted(owner, hash))
+                assertNull(repository.book(hash, owner))
+            } finally {
+                repository.file(book).delete()
+                repository.jsonFile(hash).delete()
+            }
         }
     }
     @Test fun partialDeletionReceiptRetainsLocalCopy()=runBlocking {
@@ -241,8 +321,9 @@ class DriveIntegrationTest {
             mock.deletionCapability=true;mock.deletionPermission=true;mock.partialDeletionReceipt=true
             val c=service.bind("https://unit.example",BindingPoll("approved",token="token-u1",identity=mock.identity("u1")))
             val book=cachedBook(repository,c.ownerKey)
+            mock.files["u1:$hash"] = repository.file(book).readBytes()
             try {
-                try{service.deleteBook(hash,c.ownerKey);fail()}catch(_:IllegalArgumentException){}
+                try{service.deleteBook(hash,c.ownerKey,cloudEntry(c,hash));fail()}catch(_:IllegalArgumentException){}
                 assertNotNull(repository.book(hash,c.ownerKey));assertTrue(repository.file(book).exists())
                 assertEquals(0,db.drive().isDeleted(c.ownerKey,hash))
             }finally{repository.file(book).delete()}
@@ -253,12 +334,13 @@ class DriveIntegrationTest {
             mock.deletionCapability=true;mock.deletionPermission=true
             val c=service.bind("https://unit.example",BindingPoll("approved",token="token-u1",identity=mock.identity("u1")))
             val book=cachedBook(repository,c.ownerKey)
+            mock.files["u1:$hash"] = repository.file(book).readBytes()
             val entered=CompletableDeferred<Unit>();val finish=CompletableDeferred<Unit>()
             mock.onPut={entered.complete(Unit);finish.await()}
             try {
                 coroutineScope {
                     val upload=async {service.syncPending()};entered.await()
-                    val delete=async {service.deleteBook(hash,c.ownerKey)}
+                    val delete=async {service.deleteBook(hash,c.ownerKey,cloudEntry(c,hash))}
                     delay(100);assertTrue(mock.calls.none {it.method=="DELETE"})
                     finish.complete(Unit);upload.await();delete.await()
                 }
@@ -281,7 +363,7 @@ class DriveIntegrationTest {
                 coroutineScope {
                     val download=async {service.download("file-$h",{ "epub" to "下载测试" }){_,_->}}
                     entered.await()
-                    val delete=async {service.deleteBook(h,c.ownerKey)}
+                    val delete=async {service.deleteBook(h,c.ownerKey,cloudEntry(c,h))}
                     delay(100);assertTrue(mock.calls.none {it.method=="DELETE"})
                     finish.complete(Unit);assertEquals(h,download.await());delete.await()
                 }
@@ -291,16 +373,72 @@ class DriveIntegrationTest {
             }finally {finish.complete(Unit);repository.jsonFile(h).delete()}
         }
     }
+    @Test fun liveCloudFileDownloadsDespiteProgressDeletionMarker() = runBlocking {
+        service { service, repository, db, mock ->
+            val connection = service.bind("https://unit.example", BindingPoll("approved", token = "token-u1", identity = mock.identity("u1")))
+            val owner = connection.ownerKey
+            val bytes = "Restored cloud book ${UUID.randomUUID()}".toByteArray()
+            val fileHash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            val cloudKey = "u1:$fileHash"
+            mock.deleted += cloudKey
+            service.synchronize()
+            assertEquals(1, db.drive().isDeleted(owner, fileHash))
+            mock.files[cloudKey] = bytes
+            try {
+                assertEquals(fileHash, service.download("file-$fileHash", { "epub" to "恢复的书籍" }) { _, _ -> })
+                val book = requireNotNull(repository.book(fileHash, owner))
+                assertArrayEquals(bytes, repository.file(book).readBytes())
+                assertEquals(1, db.drive().isOnCloud(owner, fileHash))
+                assertEquals(1, db.drive().isDeleted(owner, fileHash))
+                val localProgress = position(2, 100).copy(hash = fileHash)
+                repository.saveProgress(localProgress, owner)
+                service.syncPending()
+                val saved = requireNotNull(repository.progress(fileHash, owner))
+                assertEquals(localProgress.updatedAt, saved.updatedAt)
+                assertEquals(2, JSONObject(saved.locator).getJSONObject("locations").getInt("position"))
+                assertTrue(mock.calls.none { it.method == "PUT" })
+            } finally {
+                repository.book(fileHash, owner)?.let { repository.remove(it, owner) }
+                repository.jsonFile(fileHash).delete()
+            }
+        }
+    }
+    @Test fun deletionAfterMetadataLookupPreventsAttachingSharedCache() = runBlocking {
+        service { service, repository, db, mock ->
+            mock.deletionCapability = true
+            mock.deletionPermission = true
+            val connection = service.bind("https://unit.example", BindingPoll("approved", token = "token-u1", identity = mock.identity("u1")))
+            val bytes = "Shared cache fixture ${UUID.randomUUID()}".toByteArray()
+            val fileHash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            val book = Book(fileHash, "共享缓存", "epub", "$fileHash.epub", 1)
+            repository.file(book).writeBytes(bytes)
+            repository.dao.insert(book)
+            db.drive().grant(BookAccess("local", fileHash))
+            mock.files["u1:$fileHash"] = bytes
+            mock.onMetadata = { service.deleteBook(fileHash, connection.ownerKey, cloudEntry(connection, fileHash)) }
+            try {
+                val result = runCatching { service.download("file-$fileHash", { error("共享缓存不需要重新导入") }) { _, _ -> } }
+                val failure = result.exceptionOrNull() as? DriveException
+                assertEquals(410, failure?.status)
+                assertNull(repository.book(fileHash, connection.ownerKey))
+                assertNotNull(repository.book(fileHash, "local"))
+            } finally {
+                repository.remove(book, "local")
+                repository.jsonFile(fileHash).delete()
+            }
+        }
+    }
     @Test fun accountSwitchAfterRemoteCommitStillCleansOnlyCapturedAccount()=runBlocking {
         service {service,repository,db,mock ->
             mock.deletionCapability=true;mock.deletionPermission=true
             val first=service.bind("https://unit.example",BindingPoll("approved",token="token-u1",identity=mock.identity("u1")))
             val second=service.bind("https://unit.example",BindingPoll("approved",token="token-u2",identity=mock.identity("u2")))
             service.select(first);val book=cachedBook(repository,first.ownerKey)
+            mock.files["u1:$hash"] = repository.file(book).readBytes()
             db.drive().grant(BookAccess(second.ownerKey,hash))
             mock.onDelete={service.select(second)}
             try {
-                service.deleteBook(hash,first.ownerKey)
+                service.deleteBook(hash,first.ownerKey,cloudEntry(first,hash))
                 assertEquals(second.ownerKey,repository.owner.value)
                 assertNull(repository.book(hash,first.ownerKey));assertNotNull(repository.book(hash,second.ownerKey))
                 assertEquals(0,db.drive().isDeleted(second.ownerKey,hash));assertTrue(repository.file(book).exists())

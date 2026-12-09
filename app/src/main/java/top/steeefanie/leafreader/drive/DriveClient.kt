@@ -182,18 +182,17 @@ class DriveClient(baseUrl: String, private val token: String? = null, private va
         identity(it)
     }
     /** One request deletes exactly one book file and its JSON. A missing/partial receipt is not success. */
-    suspend fun deleteBook(hash: String, requestId: String, entry: RemoteEntry? = null): BookDeletionReceipt = withContext(Dispatchers.IO) {
+    suspend fun deleteBook(hash: String, requestId: String, target: BookDeletionTarget): BookDeletionReceipt = withContext(Dispatchers.IO) {
         checkHash(hash)
         require(runCatching { java.util.UUID.fromString(requestId).toString() == requestId }.getOrDefault(false))
-        entry?.let { require(it.kind == "file" && it.hash == hash && it.id.isNotBlank() && it.version.isNotBlank()) }
-        val query = entry?.let { "?file_id=${part(it.id)}" }.orEmpty()
-        val extra = mapOf("Idempotency-Key" to requestId) + (entry?.let { mapOf("If-Match" to "\"${it.version}\"") } ?: emptyMap())
-        wire("DELETE", "/books/$hash$query", extra).use { response ->
+        require(target.fileId.isNotBlank() && target.version.isNotBlank() && target.version.none { it == '"' || it == '\r' || it == '\n' })
+        val headers = mapOf("Idempotency-Key" to requestId, "If-Match" to "\"${target.version}\"")
+        wire("DELETE", "/books/$hash?file_id=${part(target.fileId)}", headers).use { response ->
             if (response.status != 200) throw failure(response)
             val json = JSONObject(response.bytes(65536).toString(Charsets.UTF_8))
             require(json.getString("book_hash") == hash && json.getBoolean("book_file_deleted") && json.getBoolean("progress_file_deleted")) { "云盘未确认书籍及进度文件均已删除，本机副本已保留" }
             val fileId = json.getString("file_id")
-            require(fileId.isNotBlank() && (entry == null || fileId == entry.id)) { "云盘删除回执与所选书籍不一致" }
+            require(fileId == target.fileId) { "云盘删除回执与所选书籍不一致" }
             val deletedAt = json.getString("deleted_at")
             require(deletedAt.endsWith("Z") && runCatching { java.time.Instant.parse(deletedAt) }.isSuccess) { "云盘删除回执时间无效" }
             BookDeletionReceipt(hash, fileId, deletedAt)

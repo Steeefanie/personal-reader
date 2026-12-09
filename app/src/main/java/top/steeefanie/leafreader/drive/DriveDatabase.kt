@@ -52,7 +52,11 @@ abstract class DriveDao {
     @Query("SELECT DISTINCT hash FROM remote_entries WHERE ownerKey=:owner AND kind='file' AND deleted=0 AND hash!=''") abstract fun observeCloudHashes(owner: String): Flow<List<String>>
     @Query("SELECT DISTINCT hash FROM remote_entries WHERE ownerKey=:owner AND kind='file' AND deleted=0 AND hash!=''") abstract suspend fun cloudHashes(owner: String): List<String>
     @Query("SELECT COUNT(*) FROM remote_entries WHERE ownerKey=:owner AND hash=:hash AND kind='file' AND deleted=0") abstract suspend fun isOnCloud(owner: String, hash: String): Int
-    @Query("SELECT * FROM remote_entries WHERE ownerKey=:owner AND hash=:hash AND kind='file' AND deleted=0 LIMIT 1") abstract suspend fun cloudFile(owner: String, hash: String): RemoteEntry?
+    @Query("SELECT * FROM remote_entries WHERE ownerKey=:owner AND hash=:hash AND kind='file' AND deleted=0 LIMIT 2") abstract suspend fun cloudFiles(owner: String, hash: String): List<RemoteEntry>
+    @Query("SELECT EXISTS(SELECT 1 FROM remote_entries WHERE ownerKey=:owner AND hash=:hash AND kind='file' AND deleted=0 AND (id!=:id OR version!=:version))")
+    abstract suspend fun hasOtherCloudFile(owner: String, hash: String, id: String, version: String): Boolean
+    @Query("UPDATE remote_entries SET deleted=1 WHERE ownerKey=:owner AND id=:id AND version=:version AND kind='file'")
+    abstract suspend fun markCloudFileDeleted(owner: String, id: String, version: String)
     @Query("UPDATE remote_entries SET deleted=1 WHERE ownerKey=:owner AND kind='file'") abstract suspend fun markAllFilesOld(owner: String)
     @Query("DELETE FROM deleted_cloud_books WHERE ownerKey=:owner AND hash=:hash") abstract suspend fun clearDeletion(owner: String, hash: String)
     @Query("UPDATE cloud_states SET dirty=1,error='',retryAt=0 WHERE ownerKey=:owner AND hash=:hash") abstract suspend fun markDirty(owner: String, hash: String)

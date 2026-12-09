@@ -69,9 +69,17 @@ class BookDownloader(
         val owner = connection.ownerKey
         locks.getOrPut("$owner:$fileId") { Mutex() }.withLock {
             guard()
-            val metadata = client.file(owner, fileId)
-            require(metadata.format in setOf("epub", "pdf")) { "暂不支持此书籍格式" }
-            serialize(owner, metadata.hash) {
+            val initial = client.file(owner, fileId)
+            serialize(owner, initial.hash) {
+                guard()
+                // A progress tombstone can outlive a restored file. Recheck under the book lock
+                // before reusing cached bytes in case deletion finished after the first request.
+                val metadata = if (repository.db.drive().isDeleted(owner, initial.hash) > 0) {
+                    client.file(owner, fileId).also {
+                        require(it.hash == initial.hash) { "书籍内容已变化，请刷新后重试" }
+                    }
+                } else initial
+                require(metadata.format in setOf("epub", "pdf")) { "暂不支持此书籍格式" }
                 guard()
                 repository.db.drive().putEntries(listOf(metadata))
                 repository.dao.book(metadata.hash)?.let { cached ->

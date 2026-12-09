@@ -154,9 +154,18 @@ class LibraryActivity:PaperActivity() {
                 if(owner!=snapshot.owner || owner!=app.repository.owner.value)return@launch
                 val connected=connection!=null && connection.ownerKey==owner && connection.status=="connected"
                 val book=item.book
+                val retry = if (connected) app.drive.pendingBookDeletion(owner, book.hash) else null
                 val removeLocal={runTask{app.repository.remove(book,owner)}}
                 val actions:List<Pair<String,()->Unit>> = when {
                     !connected -> listOf(BookRemoval.DELETE to {BookRemoval.confirmDelete(this@LibraryActivity,book.title,removeLocal)})
+                    retry != null -> listOf(
+                        BookRemoval.LOCAL to { BookRemoval.confirmLocal(this@LibraryActivity, book.title, removeLocal) },
+                        "重试上次云端删除" to {
+                            val confirmRetry = { runTask { app.drive.deleteBook(book.hash, owner, expectedRetry = retry) } }
+                            if (retry.keepLocal) BookRemoval.confirmCloudOnly(this@LibraryActivity, book.title, confirmRetry)
+                            else BookRemoval.confirmCloud(this@LibraryActivity, book.title, confirmRetry)
+                        },
+                    )
                     item.cloud==CloudMark.SYNCED -> listOf(
                         BookRemoval.LOCAL to {BookRemoval.confirmLocal(this@LibraryActivity,book.title,removeLocal)},
                         BookRemoval.CLOUD_ONLY to {BookRemoval.confirmCloudOnly(this@LibraryActivity,book.title){runTask{app.drive.deleteBook(book.hash,owner,keepLocal=true)}}},

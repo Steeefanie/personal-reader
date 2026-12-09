@@ -28,20 +28,20 @@ class DriveClientTest {
         assertFalse(client.me().canDeleteBooks)
     }
     @Test fun deletionPinsOneFileAndRequiresCompleteMatchingReceipt() = runBlocking {
-        val entry=RemoteEntry("owner","file/a?b","root","file","书.epub",hash=hash,version="v7")
+        val target=BookDeletionTarget("file/a?b","v7")
         val requestId=java.util.UUID.randomUUID().toString()
-        val json=JSONObject().put("book_hash",hash).put("file_id",entry.id).put("book_file_deleted",true)
+        val json=JSONObject().put("book_hash",hash).put("file_id",target.fileId).put("book_file_deleted",true)
             .put("progress_file_deleted",true).put("deleted_at","2026-11-07T02:03:04Z")
         val client=DriveClient("https://drive.example","token",Script { method,url,headers,body ->
             assertEquals("DELETE",method);assertTrue(url.endsWith("/books/$hash?file_id=file%2Fa%3Fb"))
             assertEquals(requestId,headers["Idempotency-Key"]);assertEquals("\"v7\"",headers["If-Match"]);assertNull(body)
             response(200,json.toString())
         })
-        assertEquals(entry.id,client.deleteBook(hash,requestId,entry).fileId)
+        assertEquals(target.fileId,client.deleteBook(hash,requestId,target).fileId)
         json.put("progress_file_deleted",false)
-        try {client.deleteBook(hash,requestId,entry);fail("Partial deletion must not remove local copy")}catch(_:IllegalArgumentException){}
+        try {client.deleteBook(hash,requestId,target);fail("Partial deletion must not remove local copy")}catch(_:IllegalArgumentException){}
         json.put("progress_file_deleted",true).put("file_id","another-book")
-        try {client.deleteBook(hash,requestId,entry);fail("Receipt must identify selected file")}catch(_:IllegalArgumentException){}
+        try {client.deleteBook(hash,requestId,target);fail("Receipt must identify selected file")}catch(_:IllegalArgumentException){}
     }
     @Test fun deletedProgressIsNeverTreatedAsAnEmptyDocument() = runBlocking {
         val client=DriveClient("https://drive.example","token",Script { _,_,_,_ -> response(410,"""{"error":{"code":"book_deleted"}}""") })
