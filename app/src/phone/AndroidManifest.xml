@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application android:label="图书" android:icon="@mipmap/ic_book_launcher" android:theme="@style/Theme.PhoneReader"
+        tools:replace="android:label,android:icon,android:theme">
+        <activity android:name=".reader.ReaderActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode" tools:replace="android:configChanges" />
+    </application>
+</manifest>

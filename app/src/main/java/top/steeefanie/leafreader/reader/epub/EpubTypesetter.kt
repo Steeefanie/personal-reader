@@ -5,7 +5,9 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.TextPaint
+import top.steeefanie.leafreader.BuildConfig
 import top.steeefanie.leafreader.storage.ReadingSettings
+import top.steeefanie.leafreader.storage.TypographyOptions
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -52,6 +54,8 @@ data class ChapterLayout(
 )
 
 object EpubTypesetter {
+    internal const val PHONE_HORIZONTAL_MARGIN_DP = 24f
+    internal const val PHONE_VERTICAL_MARGIN_DP = 18f
     const val FLAG_BOLD = 1
     const val FLAG_ITALIC = 2
     const val FLAG_SUP = 4
@@ -74,19 +78,45 @@ object EpubTypesetter {
         settings: ReadingSettings,
         typeface: Typeface,
         imageSizeProvider: (String) -> Pair<Int, Int>? = { null }
+    ): ChapterLayout = layoutChapter(chapter, width, height, density, settings, typeface, imageSizeProvider)
+
+    internal fun layoutContinuous(
+        chapter: ParsedChapter,
+        width: Int,
+        density: Float,
+        settings: ReadingSettings,
+        typeface: Typeface,
+    ): ChapterLayout = layoutChapter(chapter, width, null, density, settings, typeface) { null }
+
+    private fun layoutChapter(
+        chapter: ParsedChapter,
+        width: Int,
+        height: Int?,
+        density: Float,
+        settings: ReadingSettings,
+        typeface: Typeface,
+        imageSizeProvider: (String) -> Pair<Int, Int>?,
     ): ChapterLayout {
-        val safeWidth = max(width, 200)
-        val safeHeight = max(height, 200)
+        val continuous = height == null
+        val safeWidth = max(width, if (continuous) 1 else 200)
+        val safeHeight = height?.coerceAtLeast(200)
         val baseFontSizePx = (settings.fontSize * density).toFloat().coerceAtLeast(12f)
-        val marginH = (24f * density * settings.margins.toFloat()).coerceIn(12f * density, safeWidth * 0.28f)
-        val marginTop = 12f * density
-        val marginBottom = 12f * density
+        val horizontalDp = if (BuildConfig.PHONE_EDITION) PHONE_HORIZONTAL_MARGIN_DP else 24f
+        val maximumMargin = if (continuous) safeWidth * 0.28f else (safeWidth * 0.28f).coerceAtLeast(6f * density)
+        val marginH = (horizontalDp * density * settings.margins.toFloat())
+            .coerceIn((6f * density).coerceAtMost(maximumMargin), maximumMargin)
+        // Preserve the paper edition's 12dp default while changing all four margins together.
+        val verticalDp = if (BuildConfig.PHONE_EDITION) PHONE_VERTICAL_MARGIN_DP else 12f / TypographyOptions.defaultMargin.toFloat()
+        val verticalMargin = verticalDp * settings.margins.toFloat() * density
+        val marginTop = verticalMargin
+        val marginBottom = verticalMargin
 
         val contentLeft = marginH
-        val contentRight = (safeWidth - marginH).coerceAtLeast(contentLeft + 80f)
+        val contentRight = if (continuous) safeWidth - marginH else (safeWidth - marginH).coerceAtLeast(contentLeft + 80f)
         val contentWidth = contentRight - contentLeft
         val contentTop = marginTop
-        val contentBottom = (safeHeight - marginBottom).coerceAtLeast(contentTop + baseFontSizePx * 2f)
+        val contentBottom = safeHeight?.let { (it - marginBottom).coerceAtLeast(contentTop + baseFontSizePx * 2f) }
+            ?: Float.POSITIVE_INFINITY
         val maxPageHeight = contentBottom - contentTop
 
         val baseLineHeightPx = baseFontSizePx * settings.lineHeight.toFloat()
@@ -98,9 +128,15 @@ object EpubTypesetter {
             this.fontFeatureSettings = "lnum, pnum"
         }
 
+        val metrics = Paint.FontMetrics()
         val pages = mutableListOf<LaidOutPage>()
         val currentLines = mutableListOf<LaidOutLine>()
         var y = contentTop
+
+        fun result(): ChapterLayout {
+            val measuredHeight = safeHeight ?: ceil(pages.last().lines.last().bottom + marginBottom).toInt()
+            return ChapterLayout(chapter, pages, safeWidth, measuredHeight, marginH, marginTop, marginBottom, baseFontSizePx)
+        }
 
         fun flushPage() {
             if (currentLines.isEmpty()) return
@@ -134,7 +170,7 @@ object EpubTypesetter {
                 textSizePx = baseFontSizePx
             )
             pages += LaidOutPage(0, listOf(emptyLine), 0, 0, 0)
-            return ChapterLayout(chapter, pages, safeWidth, safeHeight, marginH, marginTop, marginBottom, baseFontSizePx)
+            return result()
         }
 
         for ((bIdx, block) in chapter.blocks.withIndex()) {
@@ -212,10 +248,11 @@ object EpubTypesetter {
                         BlockKind.PRE -> 0.9f
                         else -> 1.0f
                     }
-                    val isHeading = block.kind in setOf(
+                    val isHeading = when (block.kind) {
                         BlockKind.HEADING_1, BlockKind.HEADING_2, BlockKind.HEADING_3,
-                        BlockKind.HEADING_4, BlockKind.HEADING_5, BlockKind.HEADING_6
-                    )
+                        BlockKind.HEADING_4, BlockKind.HEADING_5, BlockKind.HEADING_6 -> true
+                        else -> false
+                    }
                     val blockFontSizePx = baseFontSizePx * scale
                     val blockLineHeightPx = blockFontSizePx * settings.lineHeight.toFloat()
 
@@ -294,7 +331,8 @@ object EpubTypesetter {
                     }
 
                     // Compute font metrics for vertical baseline positioning inside the line box
-                    val fm = paint.fontMetrics
+                    paint.getFontMetrics(metrics)
+                    val fm = metrics
                     val glyphHeight = fm.descent - fm.ascent
                     val halfLeading = (blockLineHeightPx - glyphHeight) * 0.5f
                     val baselineOffsetFromTop = halfLeading - fm.ascent
@@ -325,8 +363,15 @@ object EpubTypesetter {
                             if (lineStart >= n) break
                         }
 
-                        val lineLeft = if (isFirstLine) blockIndentLeft + firstLineExtraIndent else blockIndentLeft
-                        val availableWidth = (contentRight - blockMarginRight - lineLeft).coerceAtLeast(blockFontSizePx * 2f)
+                        // Keep the reading indent where two full-width glyphs can still fit.
+                        val indent = if (continuous) firstLineExtraIndent.coerceAtMost(
+                            (contentRight - blockMarginRight - blockIndentLeft - blockFontSizePx * 2f).coerceAtLeast(0f)
+                        ) else firstLineExtraIndent
+                        val lineLeft = if (isFirstLine) blockIndentLeft + indent else blockIndentLeft
+                        val availableWidth = (contentRight - blockMarginRight - lineLeft)
+                            .coerceAtLeast(if (continuous) 1f else blockFontSizePx * 2f)
+                        // Hanging punctuation may enter the page margin, never leave the canvas.
+                        val hangingLimit = min(availableWidth + blockFontSizePx * 1.15f, safeWidth - lineLeft)
 
                         var lineEnd = lineStart
                         var measuredW = 0f
@@ -353,7 +398,7 @@ object EpubTypesetter {
                                             pWidth += widths[lineEnd + pCount]
                                             pCount++
                                         }
-                                        if (measuredW + pWidth <= availableWidth + blockFontSizePx * 1.15f) {
+                                        if (measuredW + pWidth <= hangingLimit) {
                                             measuredW += pWidth
                                             lineEnd += pCount
                                         } else {
@@ -502,7 +547,7 @@ object EpubTypesetter {
             )
             pages += LaidOutPage(0, listOf(emptyLine), 0, 0, 0)
         }
-        return ChapterLayout(chapter, pages, safeWidth, safeHeight, marginH, marginTop, marginBottom, baseFontSizePx)
+        return result()
     }
 
     private fun startsWithFullWidthIndent(text: String): Boolean =

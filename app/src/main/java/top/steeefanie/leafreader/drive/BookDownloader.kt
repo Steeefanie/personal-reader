@@ -103,8 +103,28 @@ class BookDownloader(
                     guard(); val offset = partial.length()
                     client.content(fileId, offset, metadata.version).use { response ->
                         if (response.status !in setOf(200, 206, 416)) throw client.failure(response)
-                        try { DownloadBody.receive(response, partial, metadata.size, metadata.version, guard) { progress(it, metadata.size) } }
-                        catch (e: IllegalArgumentException) { partial.delete(); sidecar.delete(); throw e }
+                        try {
+                            coroutineScope {
+                                val transferContext = currentCoroutineContext()
+                                val disconnect = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                                    try { awaitCancellation() }
+                                    finally {
+                                        if (!transferContext.isActive) runCatching { response.disconnect() }
+                                    }
+                                }
+                                try {
+                                    DownloadBody.receive(response, partial, metadata.size, metadata.version, guard) {
+                                        progress(it, metadata.size)
+                                    }
+                                } finally {
+                                    disconnect.cancel()
+                                }
+                            }
+                        } catch (e: IllegalArgumentException) {
+                            partial.delete()
+                            sidecar.delete()
+                            throw e
+                        }
                     }
                     if (partial.length() == metadata.size) break
                     require(partial.length() > offset) { "续传没有推进，请重新下载" }

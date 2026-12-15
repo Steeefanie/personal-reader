@@ -1,11 +1,12 @@
 # 文档索引
 
-当前版本为 **图书 1.0.3**。
+**图书 1.1.0** 同时提供标准版和墨水屏版。两版共用一个 Android 工程和一个版本号。
 
 | 文档 | 内容 |
 | --- | --- |
 | [项目结构](structure.md) | 目录职能、模块边界、本机缓存与交付文件 |
 | [开发说明](development.md) | 环境、构建、测试与数据存储 |
+| [双版本界面预览](preview.md) | 模拟器、网页调参和局域网观看 |
 | [发布流程](releasing.md) | 私有签名、版本、校验与 GitHub Release |
 | [基础云盘契约](drive-contract-v1.md) | 绑定、身份、目录、下载、单书进度 |
 | [书库联动扩展](cloud-library-sync.md) | 完整列表、上传、能力与权限 |
@@ -14,6 +15,7 @@
 | [进度 JSON 示例](progress-format.json) | schemaVersion 1 的单书记录 |
 | [文字书签](text-bookmarks.md) | 内容范围、定位锚点及返回原处 |
 | [连接页导航](connection-navigation.md) | 两个入口与返回栈 |
+| [1.1.0 版本说明](releases/v1.1.0.md) | 标准版、墨水屏版、阅读改进与升级选择 |
 | [1.0.3 发布说明](releases/v1.0.3.md) | 云盘书籍下载与删除修复 |
 | [1.0.2 发布说明](releases/v1.0.2.md) | EPUB 破折号显示修复与下载信息 |
 | [1.0.1 发布说明](releases/v1.0.1.md) | 更新内容与下载信息 |

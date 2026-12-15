@@ -7,6 +7,8 @@ import androidx.room.withTransaction
 import java.io.File
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -55,6 +57,7 @@ class Repository(private val context: Context, val db: ReaderDatabase) {
                 context.contentResolver.openInputStream(uri)?.use { input -> temporary.outputStream().use { output ->
                     val buffer = ByteArray(65536)
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val count = input.read(buffer); if (count < 0) break
                         output.write(buffer, 0, count); digest.update(buffer, 0, count)
                     }
@@ -75,6 +78,7 @@ class Repository(private val context: Context, val db: ReaderDatabase) {
                 } ?: "未命名书籍"
                 val title = metadataTitle.ifBlank { sourceName.substringBeforeLast('.') }
                 val destination = File(directory, "$hash.$format")
+                currentCoroutineContext().ensureActive()
                 withContext(NonCancellable) {
                     check(temporary.renameTo(destination)) { "无法保存书籍，请检查剩余空间" }
                     try { db.withTransaction {
@@ -136,12 +140,21 @@ class Repository(private val context: Context, val db: ReaderDatabase) {
         db.drive().putState((before ?: CloudState(ownerKey, hash, "")).copy(
             currentJson = json, revision = (before?.revision ?: 0L) + 1, dirty = db.drive().isDeleted(ownerKey, hash) == 0, error = "", retryAt = 0))
     }
-    suspend fun saveProgress(value: Progress, ownerKey: String = owner.value, flushFile: Boolean = true) {
+    /** One cursor per open book. Replace it on remote changes so queued writes keep their old baseline. */
+    class ReadingSession(initial: Progress?) {
+        internal var last = initial
+    }
+
+    suspend fun saveProgress(value: Progress, ownerKey: String = owner.value, flushFile: Boolean = true,
+                             session: ReadingSession? = null) {
         var updated = false
         var latestState: Exchange? = null
         db.withTransaction {
             val before = progress(value.hash, ownerKey)
-            if (before != null && (before.updatedAt > value.updatedAt || BookState.equivalent(Exchange(listOf(before.copy(updatedAt = value.updatedAt)), emptyList()), Exchange(listOf(value), emptyList())))) {
+            // Room serializes this check and the update with the sync transaction. A write
+            // dispatched before a remote commit cannot replace the just-arrived position.
+            if (session != null && !samePosition(session.last, before)) return@withTransaction
+            if (before != null && (before.updatedAt > value.updatedAt || samePosition(before, value))) {
                 if (flushFile) db.drive().touch(ownerKey, value.hash, value.updatedAt)
                 return@withTransaction
             }
@@ -151,6 +164,7 @@ class Repository(private val context: Context, val db: ReaderDatabase) {
             else changed(ownerKey, value.hash, state)
             if (flushFile) db.drive().touch(ownerKey, value.hash, value.updatedAt)
             latestState = state
+            session?.last = value
             updated = true
         }
         if (flushFile) {
@@ -159,6 +173,13 @@ class Repository(private val context: Context, val db: ReaderDatabase) {
         }
         if (updated) onLocalChange(ownerKey, value.hash, false)
     }
+    private fun samePosition(a: Progress?, b: Progress?): Boolean {
+        if (a == null || b == null) return a == b
+        if (a == b) return true
+        return BookState.equivalent(Exchange(listOf(a.copy(updatedAt = b.updatedAt)), emptyList()),
+            Exchange(listOf(b), emptyList()))
+    }
+
     suspend fun saveBookmark(value: Bookmark, ownerKey: String = owner.value) {
         var latestState: Exchange? = null
         db.withTransaction {

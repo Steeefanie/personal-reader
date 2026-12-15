@@ -14,7 +14,7 @@ import android.app.Activity
 import android.os.Bundle
 import top.steeefanie.leafreader.library.*
 
-class ReaderApplication : Application() {
+open class ReaderApplication : Application() {
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val database by lazy { Room.databaseBuilder(this, ReaderDatabase::class.java, "reader.db").build() }
     val repository by lazy { Repository(this, database) }

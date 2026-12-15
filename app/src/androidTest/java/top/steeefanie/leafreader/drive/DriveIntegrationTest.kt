@@ -30,7 +30,7 @@ private class MockDrive : DriveTransport {
     data class State(var data: Exchange, var version: Int)
     data class Request(val method: String, val path: String, val token: String, val fileId: String?, val requestId: String?, val ifMatch: String?)
     val states = mutableMapOf<String, State>()
-    val calls = mutableListOf<Request>()
+    val calls = java.util.Collections.synchronizedList(mutableListOf<Request>())
     var onPut: (suspend () -> Unit)? = null
     var forceConflict = false
     var revoked = false
@@ -55,6 +55,7 @@ private class MockDrive : DriveTransport {
     private fun fileId(key: String) = fileIds[key] ?: "file-${key.substringAfter(':')}"
     var onMetadata: (suspend () -> Unit)? = null
     var onContent: (suspend () -> Unit)? = null
+    var streamFor: ((String, ByteArray, Map<String, String>) -> WireResponse?)? = null
     fun response(status: Int, data: String, headers: Map<String, String> = emptyMap()) = WireResponse(status, headers, ByteArrayInputStream(data.toByteArray()))
     fun identity(user: String) = DriveIdentity(user, user, "user", "device-$user", "设备", "root-$user")
     override suspend fun request(method: String, url: String, headers: Map<String, String>, body: ByteArray?): WireResponse {
@@ -96,7 +97,9 @@ private class MockDrive : DriveTransport {
                 else response(404, """{"error":{"code":"not_found"}}""")
             if(path.endsWith("/content")) {
                 onContent?.let {onContent=null;it()}
-                return WireResponse(200,mapOf("ETag" to "\"content-v1\"","Content-Length" to bytes.size.toString()),ByteArrayInputStream(bytes))
+                val responseHeaders = mapOf("ETag" to "\"content-v1\"", "Content-Length" to bytes.size.toString())
+                return streamFor?.invoke(id, bytes, responseHeaders)
+                    ?: WireResponse(200, responseHeaders, ByteArrayInputStream(bytes))
             }
             onMetadata?.let { onMetadata = null; it() }
             return response(200,JSONObject().put("id",id).put("parent_id","root-$user").put("kind","file")
@@ -536,7 +539,7 @@ class DriveIntegrationTest {
             repository.saveProgress(position(1, 100), c.ownerKey)
             mock.onPut = { repository.saveProgress(position(2, 200), c.ownerKey) }
             val sync = ProgressSync(db); val client = DriveClient(c.baseUrl, "token-u1", mock)
-            sync.sync(c, client, hash) {}
+            assertNull("Concurrent page turns must stay local", sync.sync(c, client, hash) {})
             val pending = db.drive().state(c.ownerKey, hash)!!
             assertTrue(pending.dirty)
             assertEquals(200L, BookState.decode(hash, pending.currentJson).progress.single().updatedAt)
@@ -568,6 +571,51 @@ class DriveIntegrationTest {
             assertEquals(100L, mock.states["u1:$hash"]!!.data.progress.single().updatedAt)
         } finally { db.close() }
     }
+    @Test fun staleAutosaveCannotOverwriteAnIncomingPosition() = runBlocking {
+        val db = database()
+        try {
+            val repository = Repository(IsolatedContext(base), db)
+            val owner = connection().ownerKey
+            val old = Repository.ReadingSession(null)
+            repository.saveProgress(position(1, 100), owner, false, old)
+            repository.saveProgress(position(2, 200), owner, false, old)
+            assertEquals(200L, repository.progress(hash, owner)!!.updatedAt)
+            repository.saveProgress(position(7, 300), owner, false)
+            repository.saveProgress(position(3, 400), owner, false, old)
+            assertEquals(300L, repository.progress(hash, owner)!!.updatedAt)
+            val accepted = Repository.ReadingSession(repository.progress(hash, owner))
+            repository.saveProgress(position(3, 500), owner, false, accepted)
+            assertEquals(500L, repository.progress(hash, owner)!!.updatedAt)
+        } finally { db.close() }
+    }
+
+    @Test fun indexedBookKeepsLocalEditsWhileExcludedOrAwaitingUpload() = runBlocking {
+        service { service, repository, db, mock ->
+            mock.listCapability = true
+            service.bind("https://unit.example", BindingPoll("approved", token = "token-u1", identity = mock.identity("u1")))
+            val owner = checkNotNull(service.connection()).ownerKey
+            cachedBook(repository, owner)
+            val mark = Bookmark(hash, UUID.randomUUID().toString(), "epub", "本机书签", position(2, 100).locator, 110)
+            repository.saveBookmark(mark, owner)
+            val remoteMark = mark.copy(id = UUID.randomUUID().toString(), label = "云端书签")
+            mock.states["u1:$hash"] = MockDrive.State(Exchange(listOf(position(1, 50)), listOf(remoteMark)), 1)
+            service.setLocalOnly(owner, hash, true)
+            val before = db.drive().state(owner, hash)
+            service.synchronize()
+            assertEquals(before, db.drive().state(owner, hash))
+            assertEquals(listOf(mark.id), repository.bookmarks(hash, owner).map { it.id })
+
+            service.setLocalOnly(owner, hash, false)
+            service.synchronize()
+            val pending = checkNotNull(db.drive().state(owner, hash))
+            assertTrue(pending.dirty)
+            assertEquals(100L, repository.progress(hash, owner)!!.updatedAt)
+            assertEquals(setOf(mark.id, remoteMark.id), repository.bookmarks(hash, owner).map { it.id }.toSet())
+            assertEquals(50L, BookState.decode(hash, checkNotNull(pending.baseJson)).progress.single().updatedAt)
+            assertTrue(mock.calls.none { it.method == "PUT" })
+        }
+    }
+
     @Test fun remoteIndexCanRestoreProgressWithoutAnyDownloadedBook() = runBlocking {
         service { service, _, db, mock ->
             service.bind("https://unit.example", BindingPoll("approved", token = "token-u1", identity = mock.identity("u1")))
@@ -668,6 +716,67 @@ class DriveIntegrationTest {
             try { repository.saveBookmark(bad, owner); fail() } catch (_: IllegalArgumentException) { }
             assertEquals(before, db.drive().state(owner, hash))
         } finally { db.close() }
+    }
+
+    @Test fun queuedDownloadsContinueWhileReadingAndCancelABlockedStream() = runBlocking {
+        service { service, repository, _, mock ->
+            val profile = service.bind("https://unit.example",
+                BindingPoll("approved", token = "token-u1", identity = mock.identity("u1")))
+            val entries = (1..5).map { index ->
+                val bytes = "Queue test $index ${UUID.randomUUID()}".toByteArray()
+                val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+                mock.files["u1:$hash"] = bytes
+                cloudEntry(profile, hash).copy(size = bytes.size.toLong())
+            }
+            val readingStream = CompletableDeferred<Unit>()
+            val blocked = java.util.concurrent.CountDownLatch(1)
+            val disconnect = java.util.concurrent.CountDownLatch(1)
+            val keys = entries.map { service.downloadKey(profile.id, it.id) }
+            mock.streamFor = { id, bytes, headers ->
+                when (id) {
+                    entries[0].id -> WireResponse(200, headers, object : java.io.InputStream() {
+                        override fun read(): Int {
+                            readingStream.complete(Unit)
+                            if (!disconnect.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                                throw java.io.IOException("Cancellation did not disconnect the stream")
+                            }
+                            throw java.io.IOException("Disconnected")
+                        }
+                    }) { disconnect.countDown() }
+                    entries[1].id -> WireResponse(200, headers, object : ByteArrayInputStream(bytes) {
+                        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                            check(blocked.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                            return super.read(buffer, offset, length)
+                        }
+                    })
+                    else -> null
+                }
+            }
+            try {
+                service.enqueueDownloads(entries) { "epub" to "排队测试" }
+                withTimeout(5000) { readingStream.await() }
+                assertEquals(DownloadPhase.QUEUED, service.downloads.value[keys[3]]?.phase)
+                service.cancelDownload(keys[3])
+                service.setReadingActive(true)
+                service.foreground(false)
+                service.cancelDownload(keys[0])
+                assertTrue(withContext(Dispatchers.IO) { disconnect.await(3, java.util.concurrent.TimeUnit.SECONDS) })
+                blocked.countDown()
+                withTimeout(10000) { service.downloads.first { it.isEmpty() } }
+                assertNull(repository.book(entries[0].hash, profile.ownerKey))
+                assertNull(repository.book(entries[3].hash, profile.ownerKey))
+                for (index in listOf(1, 2, 4)) {
+                    assertNotNull(repository.book(entries[index].hash, profile.ownerKey))
+                }
+            } finally {
+                blocked.countDown()
+                disconnect.countDown()
+                entries.forEach { entry ->
+                    repository.book(entry.hash, profile.ownerKey)?.let { repository.file(it).delete() }
+                }
+            }
+        }
     }
 
     private suspend fun service(action: suspend (DriveService, Repository, ReaderDatabase, MockDrive) -> Unit) {

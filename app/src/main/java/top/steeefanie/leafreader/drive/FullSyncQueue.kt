@@ -10,13 +10,16 @@ internal class FullSyncQueue(private val preferences: SharedPreferences) {
     fun due(id: String, now: Long) = pending(id) && now >= preferences.getLong("full_retry_$id", 0L)
 
     suspend fun request(id: String, retryAt: Long = 0L) = withContext(Dispatchers.IO) {
-        check(preferences.edit().putBoolean("full_pending_$id", true)
-            .putLong("full_retry_$id", retryAt).commit()) { "同步待办保存失败" }
+        preferences.commitOrThrow("同步待办保存失败") {
+            putBoolean("full_pending_$id", true)
+            putLong("full_retry_$id", retryAt)
+        }
     }
 
     suspend fun complete(id: String) = withContext(Dispatchers.IO) {
-        check(preferences.edit().remove("full_pending_$id").remove("full_retry_$id").commit()) {
-            "同步待办保存失败"
+        preferences.commitOrThrow("同步待办保存失败") {
+            remove("full_pending_$id")
+            remove("full_retry_$id")
         }
     }
 }

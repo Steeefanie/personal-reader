@@ -6,7 +6,10 @@ import android.text.TextPaint
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONObject
+import top.steeefanie.leafreader.R
 import top.steeefanie.leafreader.storage.Bookmark
 import top.steeefanie.leafreader.ui.Paper
 import top.steeefanie.leafreader.ui.dp
@@ -21,7 +24,9 @@ data class ResolvedBookmarkRange(
     val bodyEnd: Int
 )
 
-class NativeEpubView(context: Context) : View(context) {
+class NativeEpubView internal constructor(context: Context, private val interactive: Boolean) : View(context) {
+    constructor(context: Context) : this(context, true)
+
     var chapterLayout: ChapterLayout? = null
         private set
     var pageIndex: Int = 0
@@ -39,7 +44,7 @@ class NativeEpubView(context: Context) : View(context) {
     val hasSelection: Boolean get() = selectionStart >= 0 && selectionEnd > selectionStart
 
     // Callbacks
-    var onTapPoint: ((PointF) -> Unit)? = null
+    var onTapPoint: ((PointF) -> Boolean)? = null
     var onSwipeTurn: ((Boolean) -> Unit)? = null
     var onLinkActivated: ((String) -> Unit)? = null
     var onSelectionChanged: ((JSONObject?, RectF?) -> Unit)? = null
@@ -87,6 +92,7 @@ class NativeEpubView(context: Context) : View(context) {
     private var movedBeyondSlop = false
     private var longPressTriggered = false
     private var selectionWasActiveOnDown = false
+    private var touchClick: PointF? = null
     private val longPressRunnable = Runnable {
         if (!movedBeyondSlop && draggingHandle == 0) {
             if (startSelectionAt(downX, downY)) {
@@ -98,8 +104,20 @@ class NativeEpubView(context: Context) : View(context) {
 
     init {
         setBackgroundColor(Color.WHITE)
-        isClickable = true
-        isFocusable = true
+        isClickable = interactive
+        isFocusable = interactive
+    }
+
+    /** Repaint without changing the measured chapter, position or selection. */
+    internal fun applyPaper(theme: top.steeefanie.leafreader.storage.ReadingTheme) {
+        setBackgroundColor(theme.paper)
+        textPaint.color = theme.ink
+        underlinePaint.color = theme.ink
+        handlePaint.color = theme.ink
+        selectionFillPaint.color = androidx.core.graphics.ColorUtils.blendARGB(theme.paper, theme.ink, .22f)
+        quoteBarPaint.color = androidx.core.graphics.ColorUtils.blendARGB(theme.paper, theme.ink, .66f)
+        rulePaint.color = androidx.core.graphics.ColorUtils.blendARGB(theme.paper, theme.ink, .30f)
+        invalidate()
     }
 
     fun updateContent(
@@ -118,10 +136,14 @@ class NativeEpubView(context: Context) : View(context) {
         if (layoutChanged && hasSelection) {
             clearSelection(notify = true)
         }
+        if (layoutChanged && interactive && isAttachedToWindow) {
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+        }
         invalidate()
     }
 
     fun updateBookmarks(marks: List<ResolvedBookmarkRange>) {
+        if (bookmarks == marks) return
         bookmarks = marks
         invalidate()
     }
@@ -222,21 +244,29 @@ class NativeEpubView(context: Context) : View(context) {
             val count = line.charCount
             if (count == 0) continue
 
+            // Keep the typesetter's per-glyph coordinates (including justification). Only
+            // change the native paint when the style actually changes within this line.
+            var lastStyle = -1
+            var drawY = line.baseline
             for (i in 0 until count) {
                 val ch = line.text[i]
                 val flag = line.charFlags[i]
                 if ((flag and EpubTypesetter.FLAG_WHITESPACE) != 0) continue
 
-                val isSup = (flag and EpubTypesetter.FLAG_SUP) != 0
-                val isSub = (flag and EpubTypesetter.FLAG_SUB) != 0
-                textPaint.textSize = if (isSup || isSub) line.textSizePx * 0.72f else line.textSizePx
-                textPaint.isFakeBoldText = (flag and EpubTypesetter.FLAG_BOLD) != 0
-                textPaint.textSkewX = if ((flag and EpubTypesetter.FLAG_ITALIC) != 0) -0.20f else 0f
-
-                val drawY = when {
-                    isSup -> line.baseline - line.textSizePx * 0.32f
-                    isSub -> line.baseline + line.textSizePx * 0.15f
-                    else -> line.baseline
+                val style = flag and (EpubTypesetter.FLAG_BOLD or EpubTypesetter.FLAG_ITALIC or
+                    EpubTypesetter.FLAG_SUP or EpubTypesetter.FLAG_SUB)
+                if (style != lastStyle) {
+                    lastStyle = style
+                    val isSup = (flag and EpubTypesetter.FLAG_SUP) != 0
+                    val isSub = (flag and EpubTypesetter.FLAG_SUB) != 0
+                    textPaint.textSize = if (isSup || isSub) line.textSizePx * 0.72f else line.textSizePx
+                    textPaint.isFakeBoldText = (flag and EpubTypesetter.FLAG_BOLD) != 0
+                    textPaint.textSkewX = if ((flag and EpubTypesetter.FLAG_ITALIC) != 0) -0.20f else 0f
+                    drawY = when {
+                        isSup -> line.baseline - line.textSizePx * 0.32f
+                        isSub -> line.baseline + line.textSizePx * 0.15f
+                        else -> line.baseline
+                    }
                 }
                 when {
                     (flag and EpubTypesetter.FLAG_DASH_START) != 0 -> {
@@ -302,7 +332,41 @@ class NativeEpubView(context: Context) : View(context) {
         }
     }
 
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        if (!interactive) return
+        // Resolve only the displayed range when the system requests this node.
+        // A contentDescription would take precedence over the text in a screen reader.
+        val page = currentPage()
+        val body = chapterLayout?.chapter?.fullText
+        if (page != null && body != null && page.bodyStart in 0 until page.bodyEnd && page.bodyEnd <= body.length) {
+            info.className = android.widget.TextView::class.java.name
+            info.text = body.substring(page.bodyStart, page.bodyEnd)
+        } else {
+            info.contentDescription = context.getString(R.string.reading_page)
+        }
+        if (isEnabled && isClickable) {
+            val label = if (hasSelection) R.string.reading_clear_selection else R.string.reading_toggle_controls
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, context.getString(label)))
+        }
+    }
+
+    override fun performClick(): Boolean {
+        if (!interactive || !isEnabled || !isClickable) return false
+        // Keyboard and accessibility clicks have no coordinates. Use the toolbar region,
+        // never the last touched edge or a link underneath the center of the page.
+        val point = touchClick ?: PointF(width * .5f, height * .5f)
+        touchClick = null
+        val clicked = super.performClick()
+        if (hasSelection) {
+            clearSelection(notify = true)
+            return true
+        }
+        return onTapPoint?.invoke(point) == true || clicked
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!interactive || !isEnabled) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x
@@ -372,7 +436,12 @@ class NativeEpubView(context: Context) : View(context) {
                     onLinkActivated?.invoke(hitLink)
                     return true
                 }
-                onTapPoint?.invoke(PointF(event.x, event.y))
+                touchClick = PointF(event.x, event.y)
+                try {
+                    performClick()
+                } finally {
+                    touchClick = null
+                }
                 return true
             }
 

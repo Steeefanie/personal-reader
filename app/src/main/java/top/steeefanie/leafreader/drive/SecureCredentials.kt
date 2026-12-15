@@ -47,7 +47,9 @@ class SecureCredentials(context: Context) : Credentials {
         }
         val encrypted = cipher.doFinal(token.toByteArray(Charsets.UTF_8))
         val value = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(encrypted, Base64.NO_WRAP)
-        check(storage.edit().putString(connectionId, value).commit()) { "设备凭证保存失败，请重新绑定" }
+        storage.commitOrThrow("设备凭证保存失败，请重新绑定") { putString(connectionId, value) }
     }
-    override fun clear(connectionId: String) { check(storage.edit().remove(connectionId).commit()) { "清除凭证失败" } }
+    override fun clear(connectionId: String) {
+        storage.commitOrThrow("清除凭证失败") { remove(connectionId) }
+    }
 }

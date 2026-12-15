@@ -8,6 +8,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import top.steeefanie.leafreader.storage.ReaderDatabase
+import top.steeefanie.leafreader.storage.Progress
 
 /** [listed] tells whether the server's complete book list is cached for an owner; only then can
  *  "file not in the cloud" be trusted to hold back progress JSON for local-only / not-yet-uploaded books. */
@@ -17,19 +18,21 @@ class ProgressSync(private val db: ReaderDatabase, private val clock: () -> Long
     suspend fun <T> withBookLock(owner: String, hash: String, action: suspend () -> T): T = withContext(Dispatchers.IO) {
         locks.getOrPut("$owner:$hash") { Mutex() }.withLock { action() }
     }
-    private suspend fun heldBack(owner: String, hash: String): Boolean {
-        if (db.drive().isLocalOnly(owner, hash) > 0) return true
+    private suspend fun waitingForUpload(owner: String, hash: String): Boolean {
         // A local book whose file is not in the cloud waits for its upload; dirty state is kept for later.
         return listed(owner) && db.drive().hasBook(owner, hash) > 0 && db.drive().isOnCloud(owner, hash) == 0
     }
-    suspend fun sync(connection: DriveConnection, client: DriveClient, hash: String, inIndex: Boolean = false, guard: suspend () -> Unit) {
+    /** Return only a position actually replaced by this sync, never a concurrent local page turn. */
+    suspend fun sync(connection: DriveConnection, client: DriveClient, hash: String, inIndex: Boolean = false, guard: suspend () -> Unit): Progress? {
+        var changed: Progress? = null
         val owner = connection.ownerKey
         withBookLock(owner, hash) {
             if (db.drive().isDeleted(owner, hash) > 0) return@withBookLock
-            if (!inIndex && heldBack(owner, hash)) return@withBookLock
+            if (!inIndex && waitingForUpload(owner, hash)) return@withBookLock
             var lastError: Exception? = null
             repeat(3) { attempt ->
                 guard()
+                if (db.drive().isLocalOnly(owner, hash) > 0) return@withBookLock
                 val snapshot = db.drive().state(owner, hash)
                 if ((snapshot?.retryAt ?: 0) > clock()) return@withBookLock
                 val local = snapshot?.let { BookState.decode(hash, it.currentJson) } ?: BookState.empty
@@ -39,19 +42,25 @@ class ProgressSync(private val db: ReaderDatabase, private val clock: () -> Long
                     require(knownFormat == null || remote == null || (remote.state.progress.map { it.format } + remote.state.bookmarks.map { it.format }).all { it == knownFormat }) { "远端进度格式与书籍不一致" }
                     val baseline = if (remote == null) BookState.empty else snapshot?.baseJson?.let { BookState.decode(hash, it) } ?: BookState.empty
                     val result = StateMerge.merge(baseline, local, remote?.state ?: BookState.empty)
+                    if (db.drive().isLocalOnly(owner, hash) > 0) return@withBookLock
+                    val waiting = waitingForUpload(owner, hash)
                     val accepted = when {
+                        waiting -> remote
                         remote != null && BookState.equivalent(result.state, remote.state) -> remote
                         remote == null && BookState.equivalent(result.state, BookState.empty) -> null
-                        heldBack(owner, hash) -> remote
                         else -> client.writeState(hash, result.state, remote?.etag)
                     }
                     guard()
-                    db.withTransaction {
-                        if (db.drive().isDeleted(owner, hash) > 0) return@withTransaction
+                    changed = db.withTransaction {
+                        if (db.drive().isDeleted(owner, hash) > 0 || db.drive().isLocalOnly(owner, hash) > 0) return@withTransaction null
                         val latest = db.drive().state(owner, hash)
                         val acceptedState = accepted?.state ?: BookState.empty
-                        val finalMerge = if (latest == null || latest.revision == (snapshot?.revision ?: 0L)) MergeResult(acceptedState)
-                            else StateMerge.merge(local, BookState.decode(hash, latest.currentJson), acceptedState)
+                        // Before the file is uploaded, the remote document is only the sync baseline.
+                        // Keep the merged local edits dirty, including edits made during the request.
+                        val merged = if (waiting) result.state else acceptedState
+                        val unchanged = latest == null || latest.revision == (snapshot?.revision ?: 0L)
+                        val current = if (unchanged) local else BookState.decode(hash, checkNotNull(latest).currentJson)
+                        val finalMerge = if (unchanged) MergeResult(merged) else StateMerge.merge(local, current, merged)
                         listOfNotNull(result.localConflict, finalMerge.localConflict).forEach {
                             db.drive().putConflict(CloudConflict(UUID.randomUUID().toString(), owner, hash, BookState.canonical(it), clock()))
                         }
@@ -61,10 +70,13 @@ class ProgressSync(private val db: ReaderDatabase, private val clock: () -> Long
                         db.drive().putState(CloudState(owner, hash, finalJson,
                             BookState.canonical(acceptedState), accepted?.etag, latest?.revision ?: 0,
                             !BookState.equivalent(finalMerge.state, acceptedState), clock()))
+                        val before = current.progress.firstOrNull()
+                        finalMerge.state.progress.firstOrNull()?.takeIf { before?.copy(updatedAt = it.updatedAt) != it }
                     }
                     return@withBookLock
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (e: Exception) {
+                    if (db.drive().isLocalOnly(owner, hash) > 0) return@withBookLock
                     if (e is DriveException && e.status == 410 && e.code == "book_deleted") {
                         guard()
                         recordBookDeletion(db, owner, hash, clock())
@@ -90,5 +102,6 @@ class ProgressSync(private val db: ReaderDatabase, private val clock: () -> Long
             }
             throw lastError ?: IOException("同步未完成")
         }
+        return changed
     }
 }

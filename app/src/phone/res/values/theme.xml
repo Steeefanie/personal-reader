@@ -1,0 +1,20 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <color name="phone_window">#F5F5F5</color>
+    <bool name="phone_light_bars">true</bool>
+    <style name="Theme.PhoneReader" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">@bool/phone_light_bars</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="27">@bool/phone_light_bars</item>
+        <item name="android:statusBarColor">@color/phone_window</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarDividerColor" tools:targetApi="28">@android:color/transparent</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:enforceNavigationBarContrast" tools:targetApi="29">false</item>
+        <item name="android:windowBackground">@color/phone_window</item>
+        <item name="android:colorAccent">@color/reader_accent</item>
+        <item name="colorAccent">@color/reader_accent</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:forceDarkAllowed" tools:targetApi="29">false</item>
+    </style>
+</resources>

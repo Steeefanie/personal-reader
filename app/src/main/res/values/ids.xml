@@ -1,1 +1,6 @@
-<resources><item name="reader_container" type="id" /></resources>
+<resources>
+    <item name="reader_container" type="id" />
+    <item name="phone_backdrop" type="id" />
+    <item name="tab_message" type="id" />
+    <item name="preview_scroll" type="id" />
+</resources>

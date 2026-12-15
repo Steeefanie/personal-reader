@@ -23,4 +23,7 @@ local.properties
 *.db-shm
 *.db-wal
 *.log
+__pycache__/
+*.py[cod]
+.pytest_cache/
 .DS_Store

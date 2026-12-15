@@ -11,10 +11,14 @@
 | Kotlin / kotlinx.coroutines | 语言与协程 | Apache-2.0，https://github.com/JetBrains/kotlin |
 | Gradle Wrapper | 构建入口 | Apache-2.0，https://github.com/gradle/gradle |
 | Project Nayuki QR Code generator（Java） | 在本机生成设备绑定二维码 | MIT，https://github.com/nayuki/QR-Code-generator ，源码固定于 `bcfe1b018cec5f1f91b5705eca5bb4cdd34e9f8d` |
+| Liquid Glass UI | 标准版玻璃光学、弹簧及按钮动效的原生移植 | MIT，https://github.com/bilalgursen/liquid-glass/commit/03e26e0836357ade7931f55cb4a11cfe9c92076c |
+| Glisse | 标准版导航、分段控件和面板设计参考 | MIT，https://github.com/0kzh/glisse/commit/91ea5e93786588b57c952ba28add1a4192caecc0 |
 
 再分发时应保留本说明以及相应上游许可和原生库第三方声明。测试书籍为项目自建材料，不使用用户文件或商业电子书。
 
 二维码编码器仅纳入 `BitBuffer.java`、`DataTooLongException.java`、`QrCode.java`、`QrSegment.java`，每个文件保留完整 MIT 版权与许可头，不增加 Maven 依赖。未修改上游源码。
+
+标准版 APK 的 `assets/liquid-glass-licenses.txt` 随包保留两套玻璃组件的上游版权与许可。
 
 ## 本机字体
 

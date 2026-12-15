@@ -4,18 +4,21 @@ package top.steeefanie.leafreader.reader
 
 import android.graphics.Color
 import android.graphics.RectF
-import android.graphics.drawable.ColorDrawable
 import android.view.Gravity
+import android.widget.FrameLayout
 import android.widget.PopupWindow
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.graphics.drawable.toDrawable
 import kotlinx.coroutines.CoroutineScope
 import org.json.JSONObject
 import org.readium.r2.shared.publication.Locator
 import top.steeefanie.leafreader.reader.epub.NativeEpubNavigatorFragment
+import top.steeefanie.leafreader.BuildConfig
+import top.steeefanie.leafreader.R
 import top.steeefanie.leafreader.storage.Bookmark
 import top.steeefanie.leafreader.ui.*
 
-/** Native-canvas text selection handles plus a flat, shadow-free bookmark action near the selection. */
+/** Native-canvas text selection handles plus a bookmark action near the selection. */
 class TextBookmarkController(
     private val activity: AppCompatActivity,
     @Suppress("unused") private val scope: CoroutineScope,
@@ -70,12 +73,26 @@ class TextBookmarkController(
     private fun showAction(title: String, rect: RectF?, isSelection: Boolean, action: () -> Unit) {
         dismissPopup(); showingSelection = isSelection
         val button = activity.button(title) { action() }.apply {
-            background = activity.paperBackground(Color.WHITE, Paper.INK, 24)
+            background = if (BuildConfig.PHONE_EDITION) activity.phoneRipple(radius = 24)
+                else activity.paperBackground(Color.WHITE, Paper.INK, 24)
+            if (BuildConfig.PHONE_EDITION) elevation = 0f
             contentDescription = title
         }
-        val window = PopupWindow(button, activity.dp(144), activity.dp(48), false).apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT)); elevation = 0f
-            animationStyle = 0; isOutsideTouchable = false; isClippingEnabled = true
+        // The window itself clips at its edges. Keep the original target and anchor inside a transparent gutter.
+        val gutter = if (BuildConfig.PHONE_EDITION) activity.dp(12) else 0
+        val content = if (BuildConfig.PHONE_EDITION) FrameLayout(activity).apply {
+            allowGlassOverflow()
+            setPadding(gutter, gutter, gutter, gutter)
+            addView(LiquidGlassLayout(activity, material = GlassMaterial.BUTTON).apply {
+                source = activity.findViewById(R.id.reader_container)
+                tintButtonContent(button)
+                addView(button, FrameLayout.LayoutParams(-1, -1))
+            }, FrameLayout.LayoutParams(-1, -1))
+        } else button
+        val window = PopupWindow(content, activity.dp(144) + 2 * gutter, activity.dp(48) + 2 * gutter, false).apply {
+            setBackgroundDrawable(Color.TRANSPARENT.toDrawable()); elevation = 0f
+            animationStyle = if (BuildConfig.PHONE_EDITION) R.style.PhoneGlassMenuAnimation else 0
+            isOutsideTouchable = false; isClippingEnabled = true
         }
         popup = window
         window.setOnDismissListener {
@@ -92,7 +109,7 @@ class TextBookmarkController(
         val bottom = position[1] + (rect?.bottom ?: activity.dp(96).toFloat())
         val y = (if (top - activity.dp(72) > position[1]) top - activity.dp(68) else bottom + activity.dp(20))
             .toInt().coerceIn(activity.dp(24), (root.height - activity.dp(64)).coerceAtLeast(activity.dp(24)))
-        window.showAtLocation(root, Gravity.TOP or Gravity.START, x, y)
+        window.showAtLocation(root, Gravity.TOP or Gravity.START, x - gutter, y - gutter)
     }
 
     fun dismissPopup() {

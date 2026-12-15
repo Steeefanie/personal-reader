@@ -1,6 +1,7 @@
 @file:OptIn(org.readium.r2.shared.ExperimentalReadiumApi::class, org.readium.r2.shared.InternalReadiumApi::class)
 package top.steeefanie.leafreader.reader.fonts
 
+import android.graphics.Typeface
 import android.os.Build
 import android.util.LruCache
 import androidx.annotation.RequiresApi
@@ -42,13 +43,24 @@ data class DeviceFontFamily(val id: String, val name: String, val faces: List<Fo
         face.weightRange?.let { range -> (listOf(range.first, range.last) + (100..1000 step 100).filter { it in range }) }
             ?: listOf(face.weight)
     }.distinct().sorted().ifEmpty { listOf(400) }
-    fun nearest(weight: Double): Int = weights.minBy { kotlin.math.abs(it - weight) }
+    fun nearest(weight: Double): Int {
+        val bounded = (weight.takeIf(Double::isFinite) ?: 400.0)
+            .coerceIn(weights.first().toDouble(), weights.last().toDouble())
+        return weights.minBy { kotlin.math.abs(it - bounded) }
+    }
 }
 
 /** Application-local inventory. Scans system fonts once and persists metadata & unpacked TTC faces on disk. */
 class SystemFontCatalog(private val context:android.content.Context) {
     private val previewLoader=FontPreview()
     suspend fun preview(family:DeviceFontFamily,weight:Double)=previewLoader.load(family,weight)
+
+    /** Use a single face for CJK and Latin text so they share the same metrics and baseline. */
+    internal suspend fun readingTypeface(fontId: String, weight: Double): Typeface {
+        families()
+        return preview(resolveForReading(fontId), weight) ?: Typeface.DEFAULT
+    }
+
     private val mutex = Mutex()
     @Volatile private var snapshot: List<DeviceFontFamily> = emptyList()
     private val default = DeviceFontFamily(DEFAULT_FONT, "跟随系统", emptyList())

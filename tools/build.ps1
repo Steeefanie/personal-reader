@@ -1,5 +1,7 @@
-﻿param([switch]$Release, [switch]$Offline, [switch]$WithAndroidTests)
+﻿param([switch]$Release, [switch]$Offline, [switch]$WithAndroidTests, [switch]$Phone, [switch]$Compact)
 $ErrorActionPreference = 'Stop'
+if ($Compact -and ($Release -or $WithAndroidTests)) { throw '精简测试包不能与发布或仪器测试同时构建。' }
+if ($Phone -and $WithAndroidTests) { throw '请单独构建标准版和仪器测试包。' }
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $workRoot = Join-Path $projectRoot 'work'
 if (-not $env:JAVA_HOME) {
@@ -31,7 +33,12 @@ Push-Location $projectRoot
 try {
     $bundledGradle = Join-Path $workRoot 'toolchain/gradle-ready/gradle-8.14.3/bin/gradle.bat'
     $gradleCommand = if (Test-Path $bundledGradle) { $bundledGradle } elseif ($IsLinux -or $IsMacOS) { Join-Path $projectRoot 'gradlew' } else { Join-Path $projectRoot 'gradlew.bat' }
-    $tasks = if ($Release) { @('assembleRelease','testDebugUnitTest','lintRelease') } else { @('assembleDebug','testDebugUnitTest','lintDebug') }
+    $tasks = if ($Compact) {
+        $edition = if ($Phone) { 'PhoneCompact' } else { 'PaperCompact' }
+        @('-PreaderCompact=true', "assemble$edition", "test$($edition)UnitTest", "lint$edition")
+    } elseif ($Phone -and $Release) {
+        @('-PreaderPhoneRelease=true', 'assemblePhoneRelease','testPhoneReleaseUnitTest','lintPhoneRelease')
+    } elseif ($Phone) { @('assemblePhone','testPhoneUnitTest','lintPhone') } elseif ($Release) { @('assembleRelease','testDebugUnitTest','lintRelease') } else { @('assembleDebug','testDebugUnitTest','lintDebug') }
     if ($WithAndroidTests) { $tasks += @('assembleDebug','assembleDebugAndroidTest') }
     $arguments = $tasks + @('--console=plain','--max-workers=4','--no-daemon','-Pkotlin.compiler.execution.strategy=in-process')
     if ($Offline) { $arguments += '--offline' }

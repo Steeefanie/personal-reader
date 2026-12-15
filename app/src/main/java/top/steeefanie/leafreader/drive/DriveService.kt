@@ -4,14 +4,17 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.SystemClock
+import androidx.core.content.edit
 import androidx.room.withTransaction
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import top.steeefanie.leafreader.BuildConfig
 import top.steeefanie.leafreader.storage.Repository
 import top.steeefanie.leafreader.storage.Progress
 
@@ -32,6 +35,11 @@ class DriveService(
     private val pendingDeletions = PendingBookDeletions(preferences)
     private val downloader = BookDownloader(repository, File(context.filesDir, "cloud-downloads"), sync::withBookLock)
     private val refreshLock = Mutex()
+    private val downloadQueue = BookDownloadQueue(scope)
+    private val completedTransfers = MutableSharedFlow<RemoteEntry>(extraBufferCapacity = 8)
+    internal val completedDownloads = completedTransfers.asSharedFlow()
+    internal val downloads = downloadQueue.downloads
+    internal fun downloadKey(connectionId: String, fileId: String) = DownloadKey(generation, connectionId, fileId)
     private var loop: Job? = null
     @Volatile private var generation = 0L
     @Volatile private var foreground = false
@@ -55,7 +63,7 @@ class DriveService(
         }
         connectivity.registerDefaultNetworkCallback(networkCallback)
     }
-    fun close() { loop?.cancel(); bookmarkJob?.cancel(); connectivity.unregisterNetworkCallback(networkCallback) }
+    fun close() { downloadQueue.discardBefore(Long.MAX_VALUE); loop?.cancel(); bookmarkJob?.cancel(); connectivity.unregisterNetworkCallback(networkCallback) }
     suspend fun connection(): DriveConnection? = selected.value?.let { db.drive().connection(it) }
     suspend fun profiles(): List<DriveConnection> = db.drive().connections()
     suspend fun pending(): Int = connection()?.let { db.drive().pending(it.ownerKey) + if (fullSync.pending(it.id)) 1 else 0 } ?: 0
@@ -77,23 +85,28 @@ class DriveService(
     }
     suspend fun select(connection: DriveConnection?) {
         generation++
+        downloadQueue.discardBefore(generation)
         bookmarkJob?.cancel()
         loop?.cancel(); loop = null
         val owner = connection?.ownerKey ?: "local"
-        check(preferences.edit().putString("active_id", connection?.id).putString("active_owner", owner).commit()) { "连接配置保存失败" }
+        preferences.commitOrThrow("连接配置保存失败") {
+            putString("active_id", connection?.id)
+            putString("active_owner", owner)
+        }
         selected.value = connection?.id; repository.owner.value = owner
         backoffUntil = preferences.getLong("backoff_${connection?.id}", 0L)
         status.value = if (connection == null) "本地阅读模式" else "${connection.userName} · ${connection.deviceName}"
         if (foreground && connection != null && loop?.isActive != true) foreground(true)
     }
     private suspend fun session(): DriveSession {
+        val currentGeneration = generation
         val id = selected.value ?: error("请先连接云盘")
         val c = db.drive().connection(id) ?: error("连接配置不存在")
         if (c.status != "connected") error("设备需要重新绑定；离线书籍和待同步记录仍保留")
         val token = try { credentials.read(c.id) } catch (e: Exception) {
             db.drive().connectionStatus(c.id, "needs_rebind"); error("无法解密设备凭证，请重新绑定")
         } ?: error("缺少设备凭证，请重新绑定")
-        return DriveSession(c, DriveClient(c.baseUrl, token, transport), generation)
+        return DriveSession(c, DriveClient(c.baseUrl, token, transport), currentGeneration)
     }
     suspend fun guard(s: DriveSession) {
         currentCoroutineContext().ensureActive()
@@ -105,6 +118,10 @@ class DriveService(
         val identity = s.client.me()
         if (identity.userId != s.connection.userId || identity.deviceId != s.connection.deviceId) {
             db.drive().connectionStatus(s.connection.id, "needs_rebind")
+            if (selected.value == s.connection.id && generation == s.generation) {
+                generation++
+                downloadQueue.discardBefore(generation)
+            }
             error("云盘身份与绑定记录不一致，已停止同步")
         }
         guard(s)
@@ -191,7 +208,10 @@ class DriveService(
     }
     private fun listKey(id: String) = "book_list_${id}"
     private suspend fun refreshCloudBooks(s: DriveSession, identity: DriveIdentity): List<RemoteEntry>? {
-        if (!identity.canListBooks) { preferences.edit().putBoolean(listKey(s.connection.id), false).apply(); return null }
+        if (!identity.canListBooks) {
+            preferences.edit { putBoolean(listKey(s.connection.id), false) }
+            return null
+        }
         var restart = 0
         while (true) {
             try {
@@ -210,7 +230,7 @@ class DriveService(
                     db.drive().markAllFilesOld(s.connection.ownerKey)
                     db.drive().putEntries(all)
                 }
-                preferences.edit().putBoolean(listKey(s.connection.id), true).apply()
+                preferences.edit { putBoolean(listKey(s.connection.id), true) }
                 return all
             } catch (e: DriveException) {
                 if (e.status == 409 && e.code == "cursor_expired" && restart++ == 0) continue
@@ -263,7 +283,7 @@ class DriveService(
             catch (e: DriveException) { if (e.status != 401) throw e }
         }
         // Local data remains isolated under this profile; no reassignment to another user.
-        generation++; credentials.clear(current.id)
+        generation++; downloadQueue.discardBefore(generation); credentials.clear(current.id)
         db.drive().connectionStatus(current.id, "unbound")
         select(null)
     }
@@ -304,8 +324,34 @@ class DriveService(
     suspend fun cachedDirectory(parent: String): List<RemoteEntry> = connection()?.let {
         db.drive().entries(it.ownerKey, parent).filter { entry -> entry.name != ".reader" && !entry.name.endsWith(".json", true) && !entry.format.equals("json", true) }
     } ?: emptyList()
-    suspend fun download(id: String, validateBook: suspend (File) -> Pair<String, String>, progress: (Long, Long) -> Unit): String {
+    internal suspend fun enqueueDownloads(entries: List<RemoteEntry>, validateBook: suspend (File) -> Pair<String, String>) {
         val s = session()
+        guard(s)
+        require(entries.all { it.ownerKey == s.connection.ownerKey && it.kind == "file" }) {
+            "仅可下载当前账号中的书籍"
+        }
+        for (entry in entries) {
+            val key = DownloadKey(s.generation, s.connection.id, entry.id)
+            downloadQueue.enqueue(key, entry, { completedTransfers.tryEmit(entry) }) { progress ->
+                var notifiedAt = Long.MIN_VALUE
+                download(s, entry.id, validateBook) { bytes, total ->
+                    val now = SystemClock.elapsedRealtime()
+                    if (BuildConfig.PHONE_EDITION || bytes == total || notifiedAt == Long.MIN_VALUE ||
+                        now - notifiedAt >= 2000) {
+                        notifiedAt = now
+                        progress(bytes, total)
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun cancelDownload(key: DownloadKey) = downloadQueue.cancel(key)
+
+    suspend fun download(id: String, validateBook: suspend (File) -> Pair<String, String>, progress: (Long, Long) -> Unit): String =
+        download(session(), id, validateBook, progress)
+
+    private suspend fun download(s: DriveSession, id: String, validateBook: suspend (File) -> Pair<String, String>, progress: (Long, Long) -> Unit): String {
         return handled(s) {
             validate(s)
             val hash = downloader.download(s.client, s.connection, id, { guard(s) }, validateBook, progress)
@@ -317,10 +363,8 @@ class DriveService(
         }
     }
     private suspend fun syncOne(s: DriveSession, hash: String, inIndex: Boolean = false) {
-        val before = repository.progress(hash, s.connection.ownerKey)
-        sync.sync(s.connection, s.client, hash, inIndex) { guard(s) }
-        val after = repository.progress(hash, s.connection.ownerKey)
-        if (after != null && before?.copy(updatedAt = after.updatedAt) != after) remoteChanges.emit(RemoteProgressChange(s.connection.ownerKey, hash, after))
+        val changed = sync.sync(s.connection, s.client, hash, inIndex) { guard(s) }
+        if (changed != null) remoteChanges.emit(RemoteProgressChange(s.connection.ownerKey, hash, changed))
     }
     suspend fun synchronize() = synchronize(resumeOnly = false)
 
@@ -395,12 +439,12 @@ class DriveService(
             status.value = "待同步 ${db.drive().pending(s.connection.ownerKey)} 项"
         }
     }
+    // ReaderApplication counts visible readers. An older save can finish after a new reader starts.
     fun setReadingActive(active: Boolean) {
         readingActive = active
         if (active) bookmarkJob?.cancel()
     }
     fun bookOpened(owner: String, hash: String) {
-        readingActive = true
         if (owner == "local") return
         scope.launch { quietly {
             val s = session()
@@ -408,7 +452,6 @@ class DriveService(
         } }
     }
     fun bookClosed(owner: String) {
-        readingActive = false
         if (owner != "local") scope.launch { quietly { syncPending() } }
     }
     fun foreground(started: Boolean) {
@@ -425,13 +468,13 @@ class DriveService(
         try { return action() }
         catch (cancel: CancellationException) { throw cancel }
         catch (e: DriveException) {
-            if (e.status == 401) {
+            if (e.status == 401 && selected.value == s.connection.id && generation == s.generation) {
                 db.drive().connectionStatus(s.connection.id, "revoked")
                 credentials.clear(s.connection.id)
-                if (selected.value == s.connection.id) { generation++; status.value = "设备授权失效，请重新绑定；离线记录已保留" }
+                if (selected.value == s.connection.id && generation == s.generation) { generation++; downloadQueue.discardBefore(generation); status.value = "设备授权失效，请重新绑定；离线记录已保留" }
             } else if (e.status == 429) {
                 val until = clock() + e.retryAfterMillis.coerceAtLeast(5000)
-                preferences.edit().putLong("backoff_${s.connection.id}", until).commit()
+                preferences.edit(commit = true) { putLong("backoff_${s.connection.id}", until) }
                 if (selected.value == s.connection.id) backoffUntil = until
             }
             throw e

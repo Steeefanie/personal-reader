@@ -2,6 +2,8 @@
 package top.steeefanie.leafreader.reader
 
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import android.os.SystemClock
 import android.view.*
@@ -22,7 +24,13 @@ import top.steeefanie.leafreader.reader.epub.NativeEpubView
 import org.readium.r2.shared.publication.Locator
 import org.readium.r2.shared.publication.services.positions
 import top.steeefanie.leafreader.ReaderApplication
+import top.steeefanie.leafreader.BuildConfig
+import top.steeefanie.leafreader.drive.RemoteProgressChange
 import top.steeefanie.leafreader.storage.*
+import top.steeefanie.leafreader.ui.UiColors
+import top.steeefanie.leafreader.ui.dp
+import top.steeefanie.leafreader.ui.phonePanelButton
+import top.steeefanie.leafreader.ui.phonePanelUndo
 import java.io.File
 import java.util.UUID
 import java.util.zip.ZipEntry
@@ -129,6 +137,143 @@ class TextBookmarkReadingTest {
         event(MotionEvent.ACTION_DOWN,w*.9f);repeat(8){delay(25);event(MotionEvent.ACTION_MOVE,w*(.9f-.08f*(it+1)))};event(MotionEvent.ACTION_UP,w*.26f)
         delay(250);assertEquals(before,epub.currentLocator.value)
     }}
+    @Test fun opaqueSheetButtonsIgnoreBookTintButFollowDayAndNight() = runBlocking {
+        org.junit.Assume.assumeTrue(BuildConfig.PHONE_EDITION)
+        fixture("sample.epub") { reader, _, _, _ ->
+            ins.runOnMainSync {
+                val previous = reader.bookColors
+                val size = reader.dp(48)
+                val measure = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
+                val image = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                try {
+                    val close = reader.phonePanelButton { }
+                    val undo = reader.phonePanelUndo { }.apply { isEnabled = true }
+                    val floating = reader.phonePanelButton(onSheet = false) { }
+                    for (button in listOf(close, undo, floating)) {
+                        fun pixels(theme: ReadingTheme): IntArray {
+                            reader.bookColors = UiColors.forBook(theme)
+                            button.recolor()
+                            button.measure(measure, measure)
+                            button.layout(0, 0, size, size)
+                            image.eraseColor(reader.bookColors!!.card)
+                            button.draw(Canvas(image))
+                            return IntArray(size * size).also { image.getPixels(it, 0, size, 0, 0, size, size) }
+                        }
+                        val light = pixels(ReadingTheme.ORIGINAL)
+                        val night = pixels(ReadingTheme.ORIGINAL_DARK)
+                        assertFalse(light.contentEquals(night))
+                        assertEquals(button !== floating, light.contentEquals(pixels(ReadingTheme.CALM)))
+                        assertEquals(button !== floating, night.contentEquals(pixels(ReadingTheme.CALM_DARK)))
+                    }
+                } finally {
+                    reader.bookColors = previous
+                    image.recycle()
+                }
+            }
+        }
+    }
+
+    @Test fun firstPageKeyAfterTouchTurnsExactlyOnce() = runBlocking {
+        for (asset in listOf("sample.epub", "sample.pdf")) {
+            fixture(asset) { reader, nav, _, _ ->
+                fun page() = (nav as? NativeEpubNavigatorFragment)?.let { it.pageIndex + 1 }
+                    ?: nav.currentLocator.value.locations.position
+                until { page() == 1 }
+                tap(reader, .9f)
+                until { page() == 2 }
+                // Send through the window so Android's transition out of touch mode is exercised.
+                ins.sendKeyDownUpSync(KeyEvent.KEYCODE_PAGE_DOWN)
+                until { page() == 3 }
+                ins.sendKeyDownUpSync(KeyEvent.KEYCODE_PAGE_UP)
+                until { page() == 2 }
+            }
+        }
+    }
+
+    @Test fun paperBookmarkKeysDoNotTurnTheUnderlyingPage() = runBlocking {
+        org.junit.Assume.assumeTrue(!BuildConfig.PHONE_EDITION)
+        fixture("traditional.epub") { reader, nav, _, _ ->
+            tap(reader, .5f); click(reader, "目录"); clickNode("第二章")
+            until { nav.currentLocator.value.href.toString().contains("two.xhtml") && visible(reader, "返回原处") }
+            val page = nav.currentLocator.value
+            tap(reader, .5f); click(reader, "书签")
+            ins.sendKeyDownUpSync(KeyEvent.KEYCODE_PAGE_DOWN)
+            ins.waitForIdleSync()
+            assertTrue(visible(reader, "书签"))
+            assertTrue(visible(reader, "返回原处"))
+            assertEquals(page, nav.currentLocator.value)
+            click(reader, "书签")
+            ins.sendKeyDownUpSync(KeyEvent.KEYCODE_PAGE_DOWN)
+            until { nav.currentLocator.value != page && !visible(reader, "返回原处") }
+        }
+    }
+
+    @Test fun pendingCloudPositionWaitsForPanelAndSurvivesDelayedAutosave() = runBlocking {
+        org.junit.Assume.assumeTrue(!BuildConfig.PHONE_EDITION)
+        fixture("traditional.epub") { reader, nav, book, owner ->
+            val epub = nav as NativeEpubNavigatorFragment
+            val destination = checkNotNull(epub.publication.locatorFromLink(epub.publication.readingOrder[1]))
+            ins.runOnMainSync { assertTrue(nav.goForward(false)) }
+            until { epub.pageIndex == 1 }
+            tap(reader, .5f); click(reader, "排版")
+            node { it.text == "跟随默认" }
+            val remote = Progress(book.hash, book.format, destination.toJSON().toString(), System.currentTimeMillis())
+            app.repository.saveProgress(remote, owner)
+            app.drive.remoteChanges.emit(RemoteProgressChange(owner, book.hash, remote))
+            delay(1400)
+            assertEquals(remote.updatedAt, app.repository.progress(book.hash, owner)?.updatedAt)
+            assertEquals(1, epub.pageIndex)
+            clickNode("返回")
+            clickNode("跳转")
+            until { epub.currentLocator.value.href == destination.href && visible(reader, "返回原处") }
+        }
+    }
+
+    @Test fun dismissingCloudPromptProtectsProgressThroughReflowUntilANavigation() = runBlocking {
+        fixture("traditional.epub") { _, nav, book, owner ->
+            val epub = nav as NativeEpubNavigatorFragment
+            val destination = checkNotNull(epub.publication.locatorFromLink(epub.publication.readingOrder[1]))
+            ins.runOnMainSync { assertTrue(epub.goForward(false)) }
+            until { epub.pageIndex == 1 }
+            val before = epub.currentLocator.value
+            val remote = Progress(book.hash, book.format, destination.toJSON().toString(), System.currentTimeMillis())
+            app.repository.saveProgress(remote, owner)
+            app.drive.remoteChanges.emit(RemoteProgressChange(owner, book.hash, remote))
+            node { it.text == "继续当前阅读" }
+            ins.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            ins.waitForIdleSync()
+            ins.runOnMainSync { epub.submit(epub.settings.copy(fontSize = 30.0)) }
+            until { epub.currentLocator.value.locations.progression != before.locations.progression }
+            delay(1500)
+            assertEquals("Reflow must leave the cloud position alone", remote.updatedAt, app.repository.progress(book.hash, owner)?.updatedAt)
+            ins.runOnMainSync { assertTrue(epub.goForward(false)) }
+            delay(1500)
+            val saved = checkNotNull(app.repository.progress(book.hash, owner))
+            assertTrue(saved.updatedAt > remote.updatedAt)
+            assertEquals(before.href.toString(), JSONObject(saved.locator).getString("href"))
+        }
+    }
+
+    @Test fun cloudPdfOnSamePageRestoresZoomAndReturnRestoresPreviousView() = runBlocking {
+        fixture("sample.pdf") { reader, nav, book, owner ->
+            lateinit var pdf: com.github.barteksc.pdfviewer.PDFView
+            ins.runOnMainSync {
+                pdf = all(reader.window.decorView).filterIsInstance<com.github.barteksc.pdfviewer.PDFView>().single()
+            }
+            val initialZoom = pdf.zoom
+            val remote = Progress(book.hash, book.format, nav.currentLocator.value.toJSON().toString(),
+                System.currentTimeMillis(), pdf.positionOffset, initialZoom + .5f)
+            app.repository.saveProgress(remote, owner)
+            app.drive.remoteChanges.emit(RemoteProgressChange(owner, book.hash, remote))
+            clickNode("跳转")
+            until { kotlin.math.abs(pdf.zoom - remote.pdfZoom) < .001f }
+            if (BuildConfig.PHONE_EDITION) tap(reader, .5f)
+            until { visible(reader, "返回原处") }
+            click(reader, "返回原处")
+            until { kotlin.math.abs(pdf.zoom - initialZoom) < .001f }
+        }
+    }
+
     @Test fun jumpReturnSurvivesPanelsAndOnlyEffectiveManualTurnClearsIt()=runBlocking {fixture("traditional.epub"){reader,navigator,_,_->
         val epub=navigator as NativeEpubNavigatorFragment;val origin=epub.currentLocator.value
         tap(reader,.5f);click(reader,"目录");clickNode("第二章")

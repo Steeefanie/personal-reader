@@ -46,6 +46,8 @@ class NativeEpubNavigatorFragment : Fragment(), OverflowableNavigator {
         private set
     var typefaceLoader: suspend (ReadingSettings) -> Typeface = { Typeface.DEFAULT }
     var onPageChanged: ((Int, Int, Locator) -> Unit)? = null
+    internal var screenPages: Pair<Int, Int>? = null
+        private set
     var onPageLoaded: (() -> Unit)? = null
     var onSwipeTurn: ((Boolean) -> Unit)? = null
     var onInternalLink: (() -> Unit)? = null
@@ -70,14 +72,33 @@ class NativeEpubNavigatorFragment : Fragment(), OverflowableNavigator {
     private val images = HashMap<String, Bitmap>()
     private var chapterIndex = -1
     private var layout: ChapterLayout? = null
+    // A single alternate layout makes the common A → B → A adjustment reversible without
+    // repaginating twice. Never retain another chapter, bitmap or unbounded text layout.
+    private data class LayoutKey(val style: ReadingSettings, val face: Typeface, val density: Float)
+    private var layoutKey: LayoutKey? = null
+    private var alternate: Pair<LayoutKey, ChapterLayout>? = null
     private var page = 0
     private var typeface: Typeface = Typeface.DEFAULT
-    private var positionCounts: List<Int> = emptyList()
+    private var pageIndexData: EpubPageIndex? = null
     private var marks: List<Bookmark> = emptyList()
     private var resolved: List<ResolvedBookmarkRange> = emptyList()
     private var job: Job? = null
-    private var pendingTarget: Pair<Int, Target>? = null
-    private var currentAnchor: Target.Anchor? = null
+    private var typographyJob: Job? = null
+    private var loadedFont: Pair<String, Double>? = null
+    private suspend fun ensureTypeface(style: ReadingSettings) {
+        val key = style.font to style.fontWeight
+        if (key != loadedFont) {
+            typeface = typefaceLoader(style)
+            loadedFont = key
+        }
+    }
+    private data class PageRequest(val chapter: Int, val target: Target, val navigation: Boolean)
+    private var pendingTarget: PageRequest? = null
+    // Reflow and late position metadata can change the locator without moving the reader.
+    var navigationRevision = 0L
+        private set
+    // Preserve one text position across repeated reflows instead of rounding back to each new page start.
+    private var currentAnchor: Target? = null
     private var started = false
     private var loadedOnce = false
     private var laidW = 0
@@ -113,11 +134,19 @@ class NativeEpubNavigatorFragment : Fragment(), OverflowableNavigator {
     private fun start() {
         val initial = initialLocator
         viewLifecycleOwner.lifecycleScope.launch {
-            typeface = typefaceLoader(settings)
+            ensureTypeface(settings)
             if (initial == null || !go(initial, false)) show(0, Target.First)
-            launch(Dispatchers.IO) {
-                val counts = runCatching { publication.positionsByReadingOrder().map { it.size.coerceAtLeast(1) } }.getOrNull()
-                if (counts != null) withContext(Dispatchers.Main) { positionCounts = counts; if (layout != null) emit() }
+            launch(Dispatchers.IO) loadIndex@ {
+                val index = runCatching {
+                    val positions = publication.positionsByReadingOrder()
+                    if (positions.size == publication.readingOrder.size) {
+                        EpubPageIndex(IntArray(positions.size) { positions[it].size.coerceAtLeast(1) })
+                    } else null
+                }.getOrNull() ?: return@loadIndex
+                withContext(Dispatchers.Main) {
+                    pageIndexData = index
+                    if (layout != null) emit()
+                }
             }
         }
     }
@@ -125,7 +154,8 @@ class NativeEpubNavigatorFragment : Fragment(), OverflowableNavigator {
     fun submit(value: ReadingSettings) {
         settings = value
         if (!started) return
-        viewLifecycleOwner.lifecycleScope.launch { typeface = typefaceLoader(value); relayout() }
+        typographyJob?.cancel()
+        typographyJob = viewLifecycleOwner.lifecycleScope.launch { ensureTypeface(value); relayout() }
     }
 
     fun setBookmarks(value: List<Bookmark>) { marks = value; resolveMarks(); if (::pageView.isInitialized) pageView.updateBookmarks(resolved) }
@@ -133,8 +163,11 @@ class NativeEpubNavigatorFragment : Fragment(), OverflowableNavigator {
     val hasSelection: Boolean get() = ::pageView.isInitialized && pageView.hasSelection
 
     private fun relayout() {
-        val request = pendingTarget ?: layout?.pages?.getOrNull(page)?.let { chapterIndex to (currentAnchor ?: Target.Offset(it.bodyStart)) }
-        request?.let { (index, target) -> show(index, target, force = true) }
+        pageIndexData?.invalidateLayout()
+        val request = pendingTarget ?: layout?.pages?.getOrNull(page)?.let {
+            PageRequest(chapterIndex, currentAnchor ?: Target.Offset(it.bodyStart), navigation = false)
+        }
+        request?.let { show(it.chapter, it.target, force = true) }
     }
 
     override fun go(locator: Locator, animated: Boolean): Boolean {
@@ -188,14 +221,14 @@ class NativeEpubNavigatorFragment : Fragment(), OverflowableNavigator {
 
     override fun goForward(animated: Boolean): Boolean {
         val current = layout ?: return false
-        if (page < current.pages.size - 1) { page++; currentAnchor = null; render(); emit(); return true }
+        if (page < current.pages.size - 1) { page++; navigationRevision++; currentAnchor = null; render(); emit(); return true }
         if (chapterIndex < publication.readingOrder.size - 1) { show(chapterIndex + 1, Target.First); return true }
         return false
     }
 
     override fun goBackward(animated: Boolean): Boolean {
         if (layout == null) return false
-        if (page > 0) { page--; currentAnchor = null; render(); emit(); return true }
+        if (page > 0) { page--; navigationRevision++; currentAnchor = null; render(); emit(); return true }
         if (chapterIndex > 0) { show(chapterIndex - 1, Target.Last); return true }
         return false
     }
@@ -206,25 +239,43 @@ class NativeEpubNavigatorFragment : Fragment(), OverflowableNavigator {
 
     private fun show(index: Int, target: Target, force: Boolean = false) {
         if (!started || !::pageView.isInitialized) return
-        pendingTarget = index to target
+        // Resizing may restart an in-flight chapter jump. Carry that intent to completion.
+        val request = PageRequest(index, target, navigation = !force || pendingTarget?.navigation == true)
+        pendingTarget = request
         job?.cancel()
         job = viewLifecycleOwner.lifecycleScope.launch {
             val w = pageView.width; val h = pageView.height
             if (w <= 0 || h <= 0) return@launch
+            val previousChapter = chapterIndex
             val needLayout = force || index != chapterIndex || layout == null || w != laidW || h != laidH
             if (needLayout) {
-                val chapter = withContext(Dispatchers.IO) { load(index) }
+                val chapter = chapters.get(index) ?: withContext(Dispatchers.IO) { load(index) }
                 val density = resources.displayMetrics.density
                 val face = typeface; val s = settings
-                val result = withContext(Dispatchers.Default) {
+                val key = LayoutKey(s, face, density)
+                val cached = alternate?.takeIf { (style, candidate) ->
+                    style == key && candidate.chapter === chapter && candidate.width == w && candidate.height == h
+                }
+                val result = cached?.second ?: withContext(Dispatchers.Default) {
                     EpubTypesetter.layout(chapter, w, h, density, s, face) { href -> images[imageKey(index, href)]?.let { it.width to it.height } }
                 }
+                val old = layout
+                val previousKey = layoutKey
+                alternate = if (previousKey != null && old != null && old.chapter === chapter &&
+                    old.width == w && old.height == h && chapter.fullText.length <= 16_000 && chapter.blocks.size <= 500
+                ) previousKey to old else null
+                layoutKey = key
                 if (index != chapterIndex) pageView.clearSelection(true)
                 chapterIndex = index; layout = result; laidW = w; laidH = h
-                resolveMarks()
+                if (old?.chapter !== chapter) resolveMarks()
             }
-            page = pageFor(layout!!, target)
-            currentAnchor = target as? Target.Anchor
+            val nextPage = pageFor(layout!!, target)
+            if (request.navigation && loadedOnce && (index != previousChapter || nextPage != page)) navigationRevision++
+            page = nextPage
+            currentAnchor = when (target) {
+                is Target.Anchor, is Target.Offset -> target
+                else -> null
+            }
             pendingTarget = null
             render(); emit()
             if (!loadedOnce) { loadedOnce = true; onPageLoaded?.invoke() }
@@ -232,7 +283,6 @@ class NativeEpubNavigatorFragment : Fragment(), OverflowableNavigator {
     }
 
     private suspend fun load(index: Int): ParsedChapter {
-        chapters.get(index)?.let { return it }
         val link = publication.readingOrder[index]
         val bytes = publication.get(link)?.read()?.getOrNull() ?: ByteArray(0)
         val parsed = EpubChapterParser.parse(decode(bytes), titleOf(index))
@@ -349,12 +399,9 @@ class NativeEpubNavigatorFragment : Fragment(), OverflowableNavigator {
         val pages = current.pages.size
         val p = current.pages.getOrNull(page) ?: current.pages.firstOrNull() ?: return
         val progression = if (pages <= 1) 0.0 else page.toDouble() / pages
-        var position: Int? = null; var total: Double? = null
-        if (positionCounts.size == publication.readingOrder.size) {
-            val before = positionCounts.take(chapterIndex).sum(); val count = positionCounts[chapterIndex]
-            position = before + (progression * count).toInt().coerceIn(0, count - 1) + 1
-            total = ((before + progression * count) / positionCounts.sum()).coerceIn(0.0, 1.0)
-        }
+        val position = pageIndexData?.position(chapterIndex, progression)
+        val total = pageIndexData?.progression(chapterIndex, progression)
+        screenPages = pageIndexData?.screenPages(chapterIndex, page, pages)
         val full = current.chapter.fullText
         val snippet = full.substring(p.bodyStart.coerceIn(0, full.length), (p.bodyStart + 60).coerceIn(0, full.length)).takeIf { it.isNotBlank() }
         val locator = Locator(
@@ -365,8 +412,8 @@ class NativeEpubNavigatorFragment : Fragment(), OverflowableNavigator {
                 otherLocations = mapOf("nativeBodyOffset" to p.bodyStart)),
             text = Locator.Text(highlight = snippet)
         )
-        locatorFlow.value = locator
         onPageChanged?.invoke(page, pages, locator)
+        locatorFlow.value = locator
     }
 
     private fun activateLink(href: String) {
@@ -420,6 +467,10 @@ class NativeEpubNavigatorFragment : Fragment(), OverflowableNavigator {
         laidW = 0
         laidH = 0
         layout = null
+        layoutKey = null
+        alternate = null
+        screenPages = null
+        pageIndexData = null
         synchronized(images) { images.values.forEach { if (!it.isRecycled) it.recycle() }; images.clear() }
         super.onDestroyView()
     }

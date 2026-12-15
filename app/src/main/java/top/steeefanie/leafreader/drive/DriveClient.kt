@@ -55,7 +55,9 @@ class WireResponse(val status: Int, val headers: Map<String, String>, val body: 
         }
         return result.toByteArray()
     }
-    override fun close() { try { body.close() } finally { release() } }
+    private val released = java.util.concurrent.atomic.AtomicBoolean()
+    fun disconnect() { if (released.compareAndSet(false, true)) release() }
+    override fun close() { try { body.close() } finally { disconnect() } }
 }
 
 interface DriveTransport {

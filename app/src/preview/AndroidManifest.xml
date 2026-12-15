@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application android:name=".preview.PreviewApplication" android:label="图书预览"
+        android:icon="@mipmap/ic_book_launcher" android:theme="@style/Theme.PhoneReader"
+        tools:replace="android:name,android:label,android:icon,android:theme">
+        <activity android:name=".reader.ReaderActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode" tools:replace="android:configChanges" />
+        <!-- Only the SDK shell / system may send preview commands. -->
+        <receiver android:name=".preview.PreviewReceiver" android:exported="true"
+            android:permission="android.permission.DUMP"/>
+    </application>
+</manifest>

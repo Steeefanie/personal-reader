@@ -15,13 +15,18 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import org.junit.Assert.*
 import org.junit.Test
+import top.steeefanie.leafreader.BuildConfig
+import top.steeefanie.leafreader.R
 import top.steeefanie.leafreader.ReaderApplication
 import top.steeefanie.leafreader.storage.*
 import top.steeefanie.leafreader.ui.SettingsActivity
 import top.steeefanie.leafreader.ui.Paper
 import top.steeefanie.leafreader.ui.dp
+import top.steeefanie.leafreader.drive.BookAccess
 import top.steeefanie.leafreader.drive.DriveActivity
+import top.steeefanie.leafreader.drive.DriveConnection
 import top.steeefanie.leafreader.drive.DriveConnectionActivity
+import top.steeefanie.leafreader.drive.RemoteEntry
 import top.steeefanie.leafreader.reader.ReaderActivity
 import java.io.*
 import java.util.zip.*
@@ -139,7 +144,22 @@ class PresentationTest {
             dao.putEntries(listOf(top.steeefanie.leafreader.drive.RemoteEntry(connection.ownerKey,"menu-book","root","file","${book.title}.epub",size=32000,format="epub",hash=book.hash,version="v1")))
             app.drive.select(connection);prefs.edit().putString("layout","list").commit()
             activity=ins.startActivitySync(Intent(app,LibraryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            waitText(activity!!,book.title);delay(200);click(activity!!,"${book.title}，更多操作")
+            waitText(activity!!,book.title);delay(200)
+            if (!BuildConfig.PHONE_EDITION) ins.runOnMainSync {
+                val row = all(activity!!.window.decorView).first { it.contentDescription == "阅读 ${book.title}" }
+                val children = all(row)
+                val cloud = children.single { it.contentDescription == "已同步至云端" }
+                fun rect(view: View): Rect {
+                    val location = IntArray(2).also(view::getLocationOnScreen)
+                    return Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
+                }
+                val mark = rect(cloud)
+                assertTrue(cloud.isShown && !mark.isEmpty)
+                children.filter { it.isShown && (it is TextView || it is ImageButton) }.forEach {
+                    assertFalse("Cloud mark must not overlap book text or actions", Rect.intersects(mark, rect(it)))
+                }
+            }
+            click(activity!!,"${book.title}，更多操作")
             var items=panel("从本地和云端删除");assertTrue(items.any{it.text=="仅移除本地副本"});assertTrue(items.any{it.text=="仅移除云端副本"})
             screenshot("library-removal-menu")
             assertTrue(items.first{it.text=="从本地和云端删除"}.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
@@ -197,6 +217,50 @@ class PresentationTest {
             app.database.openHelper.writableDatabase.execSQL("DELETE FROM drive_connections WHERE id=?",arrayOf(connection.id))
         }
     }
+    @Test fun offlineFolderDoubleClickNavigatesOnlyOneLevel() = runBlocking {
+        val previous = app.drive.connection()
+        val connection = DriveConnection(java.util.UUID.randomUUID().toString(), "https://example.invalid",
+            "folder-test", "离线目录", "user", "test-device", "测试阅读器", "root", status = "unbound")
+        val owner = connection.ownerKey
+        var activity: Activity? = null
+        try {
+            val dao = app.database.drive()
+            dao.putConnection(connection)
+            dao.putEntries(listOf(
+                RemoteEntry(owner, "a", "root", "directory", "甲"),
+                RemoteEntry(owner, "b", "a", "directory", "乙"),
+                RemoteEntry(owner, "c", "b", "directory", "丙"),
+            ))
+            app.drive.select(connection)
+            val drive = ins.startActivitySync(Intent(app, DriveActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            activity = drive
+            waitText(drive, "甲")
+            suspend fun doubleClick(description: String, path: String, folder: String) {
+                ins.runOnMainSync {
+                    val button = all(drive.window.decorView).first { it.contentDescription == description }
+                    repeat(2) { assertTrue(button.performClick()) }
+                }
+                // The cached path and rows must agree after the offline refresh fails.
+                awaitUi {
+                    val views = all(drive.window.decorView)
+                    val message = all(views.first { it.id == R.id.tab_message }).filterIsInstance<TextView>()
+                    views.filterIsInstance<TextView>().any { it.text.toString() == path } &&
+                        message.any { it.text.startsWith("设备需要重新绑定") } &&
+                        views.any { it.contentDescription == "打开 $folder" }
+                }
+            }
+            doubleClick("打开 甲", "我的书库 / 甲", "乙")
+            doubleClick("打开 乙", "我的书库 / 甲 / 乙", "丙")
+            doubleClick("返回上级目录", "我的书库 / 甲", "乙")
+            doubleClick("返回上级目录", "我的书库", "甲")
+        } finally {
+            activity?.let { ins.runOnMainSync { it.finish() } }
+            app.drive.select(previous)
+            val db = app.database.openHelper.writableDatabase
+            db.execSQL("DELETE FROM remote_entries WHERE ownerKey=?", arrayOf(owner))
+            db.execSQL("DELETE FROM drive_connections WHERE id=?", arrayOf(connection.id))
+        }
+    }
     @Test fun overallProgressNeverUsesChapterPercentage(){
         assertEquals("已开始阅读",ProgressLabels.describe("epub","""{"locations":{"progression":0.9}}"""))
         assertEquals("已读 37%",ProgressLabels.describe("epub","""{"locations":{"progression":0.9,"totalProgression":0.37}}"""))
@@ -211,7 +275,22 @@ class PresentationTest {
             InstrumentationRegistry.getArguments().getString("expectedDensity")?.toIntOrNull()?.let {
                 assertEquals(it,activity.resources.displayMetrics.densityDpi)
             }
-            assertEquals(activity.dp(Paper.PAGE_CONTROLS_WIDTH),capsule.width)
+            val configuration = activity.resources.configuration
+            val width = configuration.screenWidthDp
+            val narrow = width < 600 && configuration.screenHeightDp >= width * 1.7f
+            val expectedWidth = if (narrow) (width - 176).coerceIn(96, 128) else Paper.PAGE_CONTROLS_WIDTH
+            assertEquals(activity.dp(expectedWidth), capsule.width)
+            if (narrow && width in 320..420) {
+                val views = all(activity.window.decorView)
+                val tabs = listOf("书库", "云盘", "设置").map { name ->
+                    views.single { it.contentDescription == name }
+                }
+                val expectedSlot = activity.dp(if (width >= 340) 60 else ((width - 160) / 3))
+                tabs.forEach { assertEquals(expectedSlot, it.width) }
+                val positions = tabs.map { view -> IntArray(2).also(view::getLocationOnScreen).first() }
+                assertEquals(expectedSlot, kotlin.math.abs(positions[1] - positions[0]))
+                assertEquals(expectedSlot, kotlin.math.abs(positions[2] - positions[1]))
+            }
             assertEquals(activity.dp(Paper.PAGE_CONTROLS_HEIGHT),capsule.height)
         }
     }
@@ -219,7 +298,64 @@ class PresentationTest {
     private suspend fun current(type:Class<out Activity>):Activity = withTimeout(10000){var result:Activity?=null;while(result==null){ins.runOnMainSync{result=ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).firstOrNull{type.isInstance(it)}};if(result==null)delay(50)};checkNotNull(result)}
     private fun screenshot(name:String){ins.waitForIdleSync();val bitmap=checkNotNull(ins.uiAutomation.takeScreenshot());File(app.cacheDir,"ui-$name${InstrumentationRegistry.getArguments().getString("previewSuffix","")}.png").outputStream().use{bitmap.compress(Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()}
     private suspend fun waitText(activity:Activity,text:String){withTimeout(10000){while(true){var found=false;ins.runOnMainSync{found=all(activity.window.decorView).filterIsInstance<TextView>().any{it.text.toString().contains(text)}};if(found)break;delay(100)}}}
-    @Test fun fourColumnGridTwoColumnListAndPageButtons()=runBlocking {
+    private suspend fun awaitUi(condition: () -> Boolean) = withTimeout(10000) {
+        var ready = false
+        while (!ready) {
+            ins.runOnMainSync { ready = condition() }
+            if (!ready) delay(50)
+        }
+    }
+    @Test fun searchFromLaterPageStartsAtFirstResult() = runBlocking {
+        val previous = app.drive.connection()
+        val prefs = app.getSharedPreferences("library-ui", 0)
+        val sort = prefs.getInt("sort", -1)
+        var activity: Activity? = null
+        try {
+            app.drive.select(null)
+            prefs.edit().putInt("sort", 2).commit()
+            val title = "未浏览的书页"
+            val input = fixture(title, "离屏作者")
+            try { app.repository.importBook(Uri.fromFile(input), app.engine::validate, "local") }
+            finally { input.delete() }
+            val hidden = app.repository.dao.ownedBooks("local").first { it.title == title }
+            imported += hidden
+            val author = "翻屏搜索测试作者"
+            repeat(48) { index ->
+                val hash = java.util.UUID.randomUUID().toString().replace("-", "").repeat(2)
+                val book = Book(hash, "翻屏测试 $index", "epub", "$hash.epub", hidden.importedAt + 1 + index)
+                app.repository.dao.insert(book)
+                imported += book
+                app.database.drive().grant(BookAccess("local", hash))
+                app.database.presentation().put(BookMetadata(hash, author))
+            }
+            val library = ins.startActivitySync(Intent(app, LibraryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            activity = library
+            waitText(library, "翻屏测试")
+            lateinit var manager: androidx.recyclerview.widget.GridLayoutManager
+            ins.runOnMainSync {
+                val list = all(library.window.decorView).filterIsInstance<androidx.recyclerview.widget.RecyclerView>().first()
+                manager = list.layoutManager as androidx.recyclerview.widget.GridLayoutManager
+                manager.scrollToPositionWithOffset(30, 0)
+            }
+            awaitUi { manager.findFirstVisibleItemPosition() > 0 }
+            assertNull(app.database.presentation().get(hidden.hash))
+            click(library, "搜索书籍")
+            ins.runOnMainSync { all(library.window.decorView).filterIsInstance<EditText>().first().setText(author) }
+            awaitUi {
+                manager.findFirstVisibleItemPosition() == 0 &&
+                    all(library.window.decorView).filterIsInstance<TextView>().any { it.text.toString() == "搜索结果 · 48 本" }
+            }
+            ins.runOnMainSync { all(library.window.decorView).filterIsInstance<EditText>().first().setText("离屏作者") }
+            waitText(library, title)
+            assertEquals("离屏作者", app.database.presentation().get(hidden.hash)?.author)
+        } finally {
+            activity?.let { ins.runOnMainSync { it.finish() } }
+            cleanup()
+            app.drive.select(previous)
+            prefs.edit().apply { if (sort == -1) remove("sort") else putInt("sort", sort) }.commit()
+        }
+    }
+    @Test fun booksUseWidthAppropriateSpansAndPageButtons()=runBlocking {
         var activity:Activity?=null
         val prefs=app.getSharedPreferences("library-ui",0);val previous=prefs.getString("layout",null)
         try{
@@ -227,43 +363,55 @@ class PresentationTest {
             repeat(14){add("书架测试 ${it+1}","测试作者")}
             activity=ins.startActivitySync(Intent(app,LibraryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             waitText(activity!!,"全部书籍");delay(500)
+            val configuration = activity!!.resources.configuration
+            val width = configuration.screenWidthDp
+            val compact = width < 600 && configuration.screenHeightDp >= width * 1.7f
+            val gridSpans = if (compact) 3 else 4
+            val listSpans = if (compact) 1 else 2
             lateinit var recycler:androidx.recyclerview.widget.RecyclerView
+            assertCapsuleSize(activity!!)
             ins.runOnMainSync{
                 recycler=all(activity!!.window.decorView).filterIsInstance<androidx.recyclerview.widget.RecyclerView>().first()
-                assertEquals(4,(recycler.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
+                assertEquals(gridSpans,(recycler.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
                 assertTrue(recycler.width>app.resources.displayMetrics.widthPixels*.9)
             }
             ins.runOnMainSync {
                 val views=all(activity!!.window.decorView)
                 assertTrue(views.first { it.contentDescription=="宫格视图" }.isSelected)
-                assertFalse(views.first { it.contentDescription=="双栏列表视图" }.isSelected)
+                assertFalse(views.first { it.contentDescription=="列表视图" }.isSelected)
                 val book=views.first { it.contentDescription?.toString()?.startsWith("阅读 书架测试")==true }
                 assertEquals(1,all(book).filterIsInstance<TextView>().size)
                 assertFalse(all(book).any { it is ImageButton })
                 assertTrue(book.isLongClickable)
             }
-            screenshot("grid-four")
+            screenshot(if (compact) "grid-three" else "grid-four")
             click(activity!!,"向下翻屏");delay(200)
             ins.runOnMainSync{assertTrue((recycler.layoutManager as androidx.recyclerview.widget.GridLayoutManager).findFirstVisibleItemPosition()>0)}
             click(activity!!,"向上翻屏");delay(200)
-            click(activity!!,"双栏列表视图");delay(300)
-            ins.runOnMainSync{assertEquals(2,(recycler.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)}
+            click(activity!!,"列表视图");delay(300)
+            ins.runOnMainSync{assertEquals(listSpans,(recycler.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)}
             ins.runOnMainSync {
                 val views=all(activity!!.window.decorView)
                 assertFalse(views.first { it.contentDescription=="宫格视图" }.isSelected)
-                assertTrue(views.first { it.contentDescription=="双栏列表视图" }.isSelected)
+                assertTrue(views.first { it.contentDescription=="列表视图" }.isSelected)
                 val book=views.first { it.contentDescription?.toString()?.startsWith("阅读 书架测试")==true }
                 assertTrue(all(book).filterIsInstance<TextView>().any { it.text.toString()=="测试作者" })
                 assertTrue(all(book).any { it is ImageButton })
+                if (compact) {
+                    val row = book as LinearLayout
+                    assertEquals(activity!!.dp(10), row.getChildAt(0).top)
+                    val divider = row.getChildAt(row.childCount - 1)
+                    assertEquals(activity!!.dp(10), divider.top - row.getChildAt(0).bottom)
+                }
             }
-            screenshot("list-two")
+            screenshot(if (compact) "list-one" else "list-two")
             ins.runOnMainSync{activity!!.finish()}
             activity=ins.startActivitySync(Intent(app,LibraryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             waitText(activity!!,"全部书籍")
             ins.runOnMainSync {
-                assertTrue(all(activity!!.window.decorView).first { it.contentDescription=="双栏列表视图" }.isSelected)
+                assertTrue(all(activity!!.window.decorView).first { it.contentDescription=="列表视图" }.isSelected)
             }
-            ins.runOnMainSync{val list=all(activity!!.window.decorView).filterIsInstance<androidx.recyclerview.widget.RecyclerView>().first();assertEquals(2,(list.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)}
+            ins.runOnMainSync{val list=all(activity!!.window.decorView).filterIsInstance<androidx.recyclerview.widget.RecyclerView>().first();assertEquals(listSpans,(list.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)}
         }finally{activity?.let{ins.runOnMainSync{it.finish()}};cleanup();prefs.edit().apply{if(previous==null)remove("layout")else putString("layout",previous)}.commit()}
     }
     @Test fun libraryAuthorSearchNavigationAndScreenshots()=runBlocking {
@@ -289,9 +437,14 @@ class PresentationTest {
             click(library,"搜索书籍")
             ins.runOnMainSync{all(library.window.decorView).filterIsInstance<EditText>().first().setText("周禾")}
             waitText(library,"日常的秩序");delay(400)
+            if (!BuildConfig.PHONE_EDITION) ins.runOnMainSync {
+                val input = all(library.window.decorView).filterIsInstance<EditText>().first()
+                val usable = input.width - input.compoundPaddingLeft - input.compoundPaddingRight
+                assertTrue("Search needs space for a query", usable >= input.paint.measureText("书名或作者"))
+            }
             ins.runOnMainSync{val text=all(library.window.decorView).filterIsInstance<TextView>().map{it.text.toString()};assertFalse(text.contains("山海之间"))}
             screenshot("search");click(library,"关闭搜索")
-            click(library,"设置");activity=current(SettingsActivity::class.java);assertTrue(activity is SettingsActivity);assertNotEquals(0,activity!!.intent.flags and Intent.FLAG_ACTIVITY_NO_ANIMATION);waitText(activity!!,"阅读时显示页码");screenshot("settings")
+            click(library,"设置");activity=current(SettingsActivity::class.java);assertTrue(activity is SettingsActivity);assertNotEquals(0,activity!!.intent.flags and Intent.FLAG_ACTIVITY_NO_ANIMATION);waitText(activity!!,"阅读时显示系统状态栏");screenshot("settings")
             val settingsHeader=headerBounds(activity!!,"设置");assertCapsuleSize(activity!!)
             assertEquals(libraryHeader.left,settingsHeader.left);assertEquals(libraryHeader.top,settingsHeader.top)
             ins.runOnMainSync{all(activity!!.window.decorView).first{it.contentDescription?.toString()?.startsWith("默认阅读排版")==true}.performClick()};delay(400);screenshot("typography")

@@ -15,6 +15,7 @@ import java.io.InputStream
 import java.net.URL
 import java.security.MessageDigest
 import javax.net.ssl.HttpsURLConnection
+import top.steeefanie.leafreader.BuildConfig
 
 internal class AppUpdate(private val context: Context) {
     data class Release(val version: String, val apkName: String, val sha256: String)
@@ -23,15 +24,14 @@ internal class AppUpdate(private val context: Context) {
 
     fun latest(installedVersion: String): Release? {
         val release = get("$RELEASES/latest/download/SHA256SUMS.txt") { input ->
-            input.bufferedReader().useLines { lines ->
-                lines.mapNotNull { APK_CHECKSUM.matchEntire(it.trim()) }.firstOrNull()?.destructured
-                    ?.let { (sha256, name, version) -> Release(version, name, sha256) }
-            }
-        } ?: error("最新发布缺少 ARM64 安装包的校验记录")
+            input.bufferedReader().useLines { lines -> releaseFromChecksums(lines, BuildConfig.PHONE_EDITION) }
+        } ?: error(if (BuildConfig.PHONE_EDITION) "最新发布缺少标准版更新包的校验记录" else "最新发布缺少墨水屏版更新包的校验记录")
         val remote = parseVersion(release.version)
         val local = parseVersion(installedVersion)
         if (compareValuesBy(remote, local, { it[0] }, { it[1] }, { it[2] }) <= 0) return null
-        require("arm64-v8a" in Build.SUPPORTED_ABIS) { "此设备不支持发布包所需的 ARM64 架构" }
+        if (release.apkName.endsWith("-arm64.apk")) {
+            require("arm64-v8a" in Build.SUPPORTED_ABIS) { "此设备不支持发布包所需的 ARM64 架构" }
+        }
         return release
     }
 
@@ -115,7 +115,23 @@ internal class AppUpdate(private val context: Context) {
     companion object {
         const val REPOSITORY = "Steeefanie/personal-reader"
         private const val RELEASES = "https://github.com/$REPOSITORY/releases"
-        private val APK_CHECKSUM = Regex("""([a-fA-F0-9]{64})\s+\*?(personal-reader-([0-9]+\.[0-9]+\.[0-9]+)-arm64\.apk)""")
+        private val APK_CHECKSUM = Regex("""([a-fA-F0-9]{64})\s+\*?(personal-reader-([0-9]+\.[0-9]+\.[0-9]+)-([a-z0-9-]+)\.apk)""")
+
+        internal fun releaseFromChecksums(lines: Sequence<String>, phone: Boolean): Release? {
+            // The original ARM64 filename keeps 1.0.x readers on the e-ink upgrade path.
+            val preferred = if (phone) "phone-arm64" else "arm64"
+            val alternate = if (phone) "phone" else "eink-arm64"
+            var fallback: Release? = null
+            for (line in lines) {
+                val (sha256, name, version, suffix) = APK_CHECKSUM.matchEntire(line.trim())?.destructured ?: continue
+                when (suffix) {
+                    preferred -> return Release(version, name, sha256)
+                    alternate -> if (fallback == null) fallback = Release(version, name, sha256)
+                }
+            }
+            return fallback
+        }
+
         private val DOWNLOAD_HOSTS = setOf(
             "github.com", "release-assets.githubusercontent.com",
             "objects.githubusercontent.com", "github-releases.githubusercontent.com"

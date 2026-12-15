@@ -1,0 +1,37 @@
+*{box-sizing:border-box}
+:root{--teal:#146e5b;--muted:#5a6866;color:#202a2b;font:14px/1.5 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif}
+body,h1,figure{margin:0}
+body{height:100vh;height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr)}
+[hidden]{display:none!important}
+header,h1,.tools,button,#connection{display:flex;align-items:center}
+header{padding:10px 22px;gap:10px;border-bottom:1px solid #e5e9e8}
+#logo{width:32px;height:32px}
+h1{font-size:17px;font-weight:650;gap:12px}
+h1 span{padding-left:12px;border-left:1px solid #d9dfdc;font-size:14px;font-weight:500;color:var(--muted)}
+#connection{margin-left:auto;gap:7px;color:var(--muted);font-size:12px}
+#connection:before{content:"";width:7px;height:7px;background:#d6a24e;border-radius:50%}
+#connection.online:before{background:#25a27c;box-shadow:0 0 0 3px #e4f6ef}
+.tools{gap:4px;margin-left:12px}
+button{font:inherit;font-size:13px;color:inherit;cursor:pointer;background:transparent;border:none;border-radius:8px;gap:6px;justify-content:center;padding:10px 12px}
+button:hover{background:#e9eeec}
+button.active{color:var(--teal);background:#e4f2eb}
+button:disabled{opacity:.5;cursor:default}
+button:focus-visible{outline:2px solid #299376}
+button svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#pause.active path:first-child,#pause:not(.active) path:last-child,#zoom.active path:last-child{display:none}
+main{container-type:size;overflow:auto;background:radial-gradient(#dce3e0 .8px,transparent .95px) 0 0 / 18px 18px,#f3f6f5}
+#loading{display:grid;place-items:center;height:100%;color:var(--muted);margin:0}
+#screens{width:max-content;min-width:100%;min-height:100%;display:flex;justify-content:center;align-items:center;padding:12px;gap:20px}
+figure{width:min(720px,100cqw - 24px,(100cqh - 24px) * 720 / 1520)}
+.compare figure{width:min(720px,50cqw - 22px,(100cqh - 52px) * 720 / 1520)}
+.zoom figure{width:min(720px,160cqw)}
+.zoom.compare figure{width:min(720px,100cqw - 24px)}
+canvas{display:block;width:100%;height:auto;border-radius:5% / 2.37%;box-shadow:0 0 0 3px #222629,0 5px 14px #1f342f24}
+figcaption{text-align:center;color:var(--muted);font-size:12px;height:28px}
+#screens:not(.compare) figcaption{display:none}
+@media(max-width:620px){
+  header{padding:8px 12px 4px;gap:5px 8px;flex-wrap:wrap}
+  #logo{width:26px;height:26px}
+  .tools{width:100%;margin:0;justify-content:space-evenly}
+  button{flex:auto;padding-inline:6px}
+}

@@ -2,6 +2,8 @@ package top.steeefanie.leafreader.library
 
 import android.content.Context
 import android.graphics.*
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.withTranslation
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
@@ -17,6 +19,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.readium.r2.shared.publication.firstWithRel
+import top.steeefanie.leafreader.BuildConfig
 import top.steeefanie.leafreader.ReaderApplication
 import top.steeefanie.leafreader.storage.*
 import top.steeefanie.leafreader.ui.*
@@ -40,14 +43,16 @@ object ProgressLabels {
         if(locator==null)return "未读"
         return runCatching {
             val locations=JSONObject(locator).optJSONObject("locations")
-            if(format=="pdf") {
-                val page=locations?.optInt("position",0) ?: 0
-                if(page>0) { if(pages>0) "第 $page / $pages 页" else "第 $page 页" } else "已开始阅读"
-            } else {
-                val total=locations?.optDouble("totalProgression",Double.NaN) ?: Double.NaN
-                if(total.isFinite() && total in 0.0..1.0) "已读 ${(total*100).toInt()}%" else "已开始阅读"
-            }
+            formatLocation(format, locations?.optInt("position"), locations?.optDouble("totalProgression", Double.NaN), pages)
         }.getOrDefault("已开始阅读")
+    }
+
+    internal fun formatLocation(format: String, page: Int?, total: Double?, pages: Int): String {
+        if (format == "pdf") {
+            if (page == null || page <= 0) return "已开始阅读"
+            return if (pages > 0) "第 $page / $pages 页" else "第 $page 页"
+        }
+        return if (total != null && total in 0.0..1.0) "已读 ${(total * 100).toInt()}%" else "已开始阅读"
     }
 }
 class BookPresentation(private val app:ReaderApplication) {
@@ -68,10 +73,19 @@ class BookPresentation(private val app:ReaderApplication) {
             })
         }.flowOn(Dispatchers.Default)
     }
-    suspend fun ensure(book:Book) = withContext(Dispatchers.IO) { extraction.withLock {
+    suspend fun ensure(book: Book) = extract(book, authorOnly = false)
+
+    /** A title filter can hide books before their author has ever been loaded. Skip cover decoding during search. */
+    suspend fun ensureAuthor(book: Book) = extract(book, authorOnly = true)
+
+    private suspend fun extract(book: Book, authorOnly: Boolean) = withContext(Dispatchers.IO) { extraction.withLock {
         val old=app.database.presentation().get(book.hash)
-        if(old!=null && (old.coverState!="ready" || File(covers,old.coverName).exists()))return@withLock
-        var author=""; var pages=0; var coverName=""; var status="none"
+        if (old != null && (authorOnly || when (old.coverState) {
+            "pending" -> false
+            "ready" -> File(covers, old.coverName).exists()
+            else -> true
+        })) return@withLock
+        var author=old?.author.orEmpty(); var pages=old?.pageCount ?: 0; var coverName=""; var status="none"
         var bitmap:Bitmap?=null
         try {
             val file=app.repository.file(book)
@@ -80,16 +94,20 @@ class BookPresentation(private val app:ReaderApplication) {
             try {
                 author=publication.metadata.authors.joinToString(" / "){it.name}.take(512)
                 pages=publication.metadata.numberOfPages ?: 0
-                coverPath=(publication.resources+publication.readingOrder).firstWithRel("cover")?.url()?.toString()
+                coverPath=if (authorOnly) null else (publication.resources+publication.readingOrder).firstWithRel("cover")?.url()?.toString()
             } finally { publication.close() }
             currentCoroutineContext().ensureActive()
+            if (authorOnly) {
+                app.database.presentation().put(BookMetadata(book.hash, author, coverState = "pending", pageCount = pages))
+                return@withLock
+            }
             if(book.format=="pdf") {
                 ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
                     PdfRenderer(descriptor).use { renderer ->
                         pages=renderer.pageCount
                         if(pages>0) renderer.openPage(0).use { page ->
                             val scale=minOf(320f/page.width.coerceAtLeast(1),480f/page.height.coerceAtLeast(1))
-                            bitmap=Bitmap.createBitmap((page.width*scale).toInt().coerceIn(1,320),(page.height*scale).toInt().coerceIn(1,480),Bitmap.Config.ARGB_8888)
+                            bitmap = createBitmap((page.width * scale).toInt().coerceIn(1, 320), (page.height * scale).toInt().coerceIn(1, 480))
                             Canvas(bitmap!!).drawColor(Color.WHITE)
                             page.render(bitmap!!,null,null,PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                         }
@@ -118,19 +136,21 @@ class BookPresentation(private val app:ReaderApplication) {
             }
             bitmap?.let { source ->
                 val scale=minOf(1f,320f/source.width,480f/source.height)
-                val gray=Bitmap.createBitmap((source.width*scale).toInt().coerceAtLeast(1),(source.height*scale).toInt().coerceAtLeast(1),Bitmap.Config.RGB_565)
+                val cover = createBitmap((source.width * scale).toInt().coerceAtLeast(1), (source.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.RGB_565)
                 try {
-                    val canvas=Canvas(gray);canvas.drawColor(Color.WHITE)
-                    canvas.drawBitmap(source,null,Rect(0,0,gray.width,gray.height),Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply{colorFilter=ColorMatrixColorFilter(ColorMatrix().apply{setSaturation(0f)})})
+                    val canvas=Canvas(cover);canvas.drawColor(Color.WHITE)
+                    canvas.drawBitmap(source,null,Rect(0,0,cover.width,cover.height),Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                        if (!BuildConfig.PHONE_EDITION) colorFilter=ColorMatrixColorFilter(ColorMatrix().apply{setSaturation(0f)})
+                    })
                     val temp=File(covers,"${book.hash}.tmp")
-                    try { temp.outputStream().use{check(gray.compress(Bitmap.CompressFormat.PNG,100,it))};check(temp.renameTo(File(covers,"${book.hash}.png"))) }
+                    try { temp.outputStream().use{check(cover.compress(Bitmap.CompressFormat.PNG,100,it))};check(temp.renameTo(File(covers,"${book.hash}.png"))) }
                     finally {temp.delete()}
                     coverName="${book.hash}.png";status="ready"
-                } finally {gray.recycle()}
+                } finally {cover.recycle()}
             }
         } catch(cancel:CancellationException){throw cancel}
-        catch(_:Exception){status="failed"}
-        catch(_:OutOfMemoryError){status="failed"}
+        catch(_:Exception){if (authorOnly) return@withLock; status="failed"}
+        catch(_:OutOfMemoryError){if (authorOnly) return@withLock; status="failed"}
         finally {bitmap?.recycle()}
         app.database.presentation().put(BookMetadata(book.hash,author,coverName,status,pages))
     } }
@@ -141,7 +161,13 @@ private object CoverMemory {
 }
 class CoverView(context:Context):androidx.appcompat.widget.AppCompatImageView(context) {
     private var load:Job?=null
-    init{scaleType=ImageView.ScaleType.FIT_CENTER;importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO;background=context.paperBackground(Color.WHITE,Paper.line,0);setPadding(context.dp(1),context.dp(1),context.dp(1),context.dp(1))}
+    init{
+        scaleType=ImageView.ScaleType.FIT_CENTER
+        importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        background=if(BuildConfig.PHONE_EDITION)context.paperBackground(context.palette.page, radius = 0)
+            else context.paperBackground(Color.WHITE,Paper.line,0)
+        if(!BuildConfig.PHONE_EDITION)setPadding(context.dp(1),context.dp(1),context.dp(1),context.dp(1))
+    }
     fun bind(item:LibraryItem,app:ReaderApplication,scope:CoroutineScope) {
         load?.cancel();tag=item.book.hash
         val metadata=item.metadata
@@ -162,16 +188,35 @@ class CoverView(context:Context):androidx.appcompat.widget.AppCompatImageView(co
     }
     fun release(){load?.cancel();load=null;tag=null;setImageDrawable(null)}
 }
-private class BookPlaceholder(val title:String,val format:String):android.graphics.drawable.Drawable() {
+private class BookPlaceholder(title:String,format:String):android.graphics.drawable.Drawable() {
     private val paint=Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rows = title.filterNot { it.isWhitespace() }.take(9).chunked(3)
+    private val formatLabel = format.uppercase()
     override fun draw(canvas:Canvas){
-        val w=bounds.width().toFloat();val h=bounds.height().toFloat();canvas.save();canvas.translate(bounds.left.toFloat(),bounds.top.toFloat())
-        paint.color=Color.rgb(240,240,240);paint.style=Paint.Style.FILL;canvas.drawRect(0f,0f,w,h,paint)
-        paint.color=Color.LTGRAY;paint.strokeWidth=1f;paint.style=Paint.Style.STROKE;canvas.drawRect(.5f,.5f,w-.5f,h-.5f,paint);canvas.drawLine(w*.1f,0f,w*.1f,h,paint)
-        paint.style=Paint.Style.FILL;paint.color=Color.BLACK;paint.textAlign=Paint.Align.CENTER;paint.typeface=Typeface.create("sans-serif",Typeface.BOLD);paint.textSize=w*.21f
-        val text=title.filterNot{it.isWhitespace()};val rows=text.take(9).chunked(3)
-        rows.forEachIndexed{i,s->canvas.drawText(s,w*.55f,h*.26f+i*w*.27f,paint)}
-        paint.typeface=Typeface.DEFAULT;paint.textSize=w*.12f;paint.color=Color.DKGRAY;canvas.drawText(format.uppercase(),w*.55f,h*.88f,paint);canvas.restore()
+        val w = bounds.width().toFloat()
+        val h = bounds.height().toFloat()
+        canvas.withTranslation(bounds.left.toFloat(), bounds.top.toFloat()) {
+            paint.color = Color.rgb(240, 240, 240)
+            paint.style = Paint.Style.FILL
+            drawRect(0f, 0f, w, h, paint)
+            if (!BuildConfig.PHONE_EDITION) {
+                paint.color = Color.LTGRAY
+                paint.strokeWidth = 1f
+                paint.style = Paint.Style.STROKE
+                drawRect(.5f, .5f, w - .5f, h - .5f, paint)
+                drawLine(w * .1f, 0f, w * .1f, h, paint)
+            }
+            paint.style = Paint.Style.FILL
+            paint.color = Color.BLACK
+            paint.textAlign = Paint.Align.CENTER
+            paint.typeface = Typeface.DEFAULT_BOLD
+            paint.textSize = w * .21f
+            for (i in rows.indices) drawText(rows[i], w * .55f, h * .26f + i * w * .27f, paint)
+            paint.typeface = Typeface.DEFAULT
+            paint.textSize = w * .12f
+            paint.color = Color.DKGRAY
+            drawText(formatLabel, w * .55f, h * .88f, paint)
+        }
     }
     override fun setAlpha(alpha:Int){paint.alpha=alpha}
     override fun setColorFilter(filter:ColorFilter?){paint.colorFilter=filter}

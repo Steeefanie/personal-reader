@@ -219,8 +219,9 @@ object EpubChapterParser {
             if (consecutiveBrs > 0) {
                 val hasVisibleText = chunk.any { !isSpaceChar(it) }
                 if (hasVisibleText) {
-                    val trimmed = chunk.trim { it <= ' ' }
-                    val startsWithIndent = trimmed.startsWith("\u3000") || trimmed.startsWith("　") || trimmed.startsWith("&emsp;")
+                    // A full-width space is a paragraph marker, so skip ASCII spacing only.
+                    val start = chunk.indexOfFirst { it > ' ' }
+                    val startsWithIndent = start >= 0 && (chunk[start] == '\u3000' || chunk.startsWith("&emsp;", start))
                     val isNewParagraph = consecutiveBrs >= 2 || startsWithIndent
                     if (isNewParagraph && currentText.any { !isSpaceChar(it) }) {
                         flushBlock()

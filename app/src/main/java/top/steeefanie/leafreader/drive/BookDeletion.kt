@@ -19,11 +19,11 @@ internal class PendingBookDeletions(private val preferences: SharedPreferences) 
 
     fun save(owner: String, hash: String, pending: PendingBookDeletion) {
         val value = JSONArray().put(pending.target.fileId).put(pending.target.version).put(pending.keepLocal).toString()
-        check(preferences.edit().putString(key(owner, hash), value).commit()) { "无法保存云端删除待办" }
+        preferences.commitOrThrow("无法保存云端删除待办") { putString(key(owner, hash), value) }
     }
 
     fun complete(owner: String, hash: String) {
-        check(preferences.edit().remove(key(owner, hash)).commit()) { "无法更新云端删除待办" }
+        preferences.commitOrThrow("无法更新云端删除待办") { remove(key(owner, hash)) }
     }
 }
 

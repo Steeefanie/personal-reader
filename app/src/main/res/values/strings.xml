@@ -1,0 +1,13 @@
+<resources>
+    <string name="font_latin_sample" translatable="false">Reading Aa 0123456789</string>
+    <string name="current_font_name">当前字体：%1$s</string>
+    <string name="library_import_progress">正在导入 %1$d/%2$d</string>
+    <string name="library_book_progress">%1$s · %2$s</string>
+    <string name="reading_page_number">第 %1$d 页（共 %2$d 页）</string>
+    <string name="toc_page_number">%1$d</string>
+    <string name="reading_search_query">正在搜索“%1$s”…</string>
+    <string name="reading_search_progress">已找到 %1$d 条，继续搜索…</string>
+    <string name="reading_page">阅读正文</string>
+    <string name="reading_toggle_controls">显示或隐藏阅读工具</string>
+    <string name="reading_clear_selection">取消文字选择</string>
+</resources>

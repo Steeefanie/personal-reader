@@ -1,0 +1,47 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="48dp" android:height="48dp"
+    android:viewportWidth="576" android:viewportHeight="576">
+    <!-- Raise the artwork by 1.5% of the viewport for optical centering. -->
+    <group android:translateY="-8.64">
+        <!-- Translucent cover. The launcher supplies the outer mask and background. -->
+        <path android:fillColor="#1B3969A7"
+            android:pathData="M64,209 Q64,184 90,184 H486 Q512,184 512,209 V423 Q512,460 476,453 C407,438 348,441 295,460 Q288,463 281,460 C228,441 169,438 100,453 Q64,460 64,423 Z" />
+        <path android:pathData="M64,208 Q64,185 90,185 H486 Q512,185 512,208 V421 Q512,456 476,450 C407,435 348,438 295,457 Q288,460 281,457 C228,438 169,435 100,450 Q64,456 64,421 Z"
+            android:strokeColor="#50499EEA" android:strokeWidth="2">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="288" android:startY="185" android:endX="288" android:endY="458"
+                    android:startColor="#D6B6DFFF" android:endColor="#D89FCDFF" />
+            </aapt:attr>
+        </path>
+        <path android:fillColor="#1A2164B4"
+            android:pathData="M81,195 H495 V408 Q495,437 468,431 C405,416 349,418 288,451 C227,418 171,416 108,431 Q81,437 81,408 Z" />
+        <!-- Blue pages, edge light, lower lip and centre fold. -->
+        <path android:pathData="M86,188 Q86,169 108,160 C167,136 239,143 288,183 C337,143 409,136 468,160 Q490,169 490,188 V406 Q490,428 469,424 C403,407 343,412 288,444 C233,412 173,407 107,424 Q86,428 86,406 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="288" android:startY="146" android:endX="288" android:endY="444"
+                    android:startColor="#66A4FB" android:centerColor="#528EF5" android:endColor="#3772EE" />
+            </aapt:attr>
+        </path>
+        <path android:fillColor="#56FFFFFF"
+            android:pathData="M86,188 Q86,169 108,160 C167,136 239,143 288,183 C337,143 409,136 468,160 Q490,169 490,188 Q489,174 468,165 C409,141 337,148 288,188 C239,148 167,141 108,165 Q87,174 86,188 Z" />
+        <path android:fillColor="#3E1046C5"
+            android:pathData="M86,406 Q86,428 107,424 C173,407 233,412 288,444 C343,412 403,407 469,424 Q490,428 490,406 Q488,424 469,420 C403,403 343,408 288,440 C233,408 173,403 107,420 Q88,424 86,406 Z" />
+        <path android:pathData="M284.8,185 L288,187 L291.2,185 V442 L288,444 L284.8,442 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="288" android:startY="185" android:endX="288" android:endY="444"
+                    android:startColor="#3A72DC" android:endColor="#194FCD" />
+            </aapt:attr>
+        </path>
+        <!-- The ribbon follows the curved upper edge of the right-hand page. -->
+        <path android:fillColor="#18104EB1" android:pathData="M378,150 H432 V251 L405,232 L378,251 Z" />
+        <path android:fillColor="#28144ABA" android:pathData="M381,150 H429 V246 L405,229 L381,246 Z" />
+        <path android:pathData="M381,146.5 Q405,145 429,147.5 V241 L405,224 L381,241 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="381" android:startY="146" android:endX="398" android:endY="241"
+                    android:startColor="#FFDD27" android:endColor="#FFCB0B" />
+            </aapt:attr>
+        </path>
+        <path android:fillColor="#6BFFFFFF" android:pathData="M381,146.5 Q405,145 429,147.5 V151 Q405,149 381,150 Z" />
+    </group>
+</vector>

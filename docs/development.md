@@ -18,6 +18,25 @@ $env:ANDROID_HOME = '<Android SDK 目录>'
 
 调试 APK 位于 `app/build/outputs/apk/debug/`；仪器测试包位于 `app/build/outputs/apk/androidTest/debug/`。发布签名需按 [releasing.md](releasing.md) 单独配置。
 
+## ARM64 精简测试包
+
+在 ARM64 真机上测试时可以单独构建精简包。它沿用对应版本的应用 ID 和本机开发签名。覆盖安装前须确认签名一致。保留通用调试包用于其他架构和调试，网页调参仍使用独立预览包。
+
+| 版本 | Windows 构建命令 | APK（相对于 `app/build/outputs/apk/`） |
+| --- | --- | --- |
+| 标准版 | `.\tools\build.ps1 -Compact -Phone` | `phoneCompact/app-phoneCompact.apk` |
+| 墨水屏版 | `.\tools\build.ps1 -Compact` | `paperCompact/app-paperCompact.apk` |
+
+macOS 和 Linux 可运行 `./gradlew -PreaderCompact=true :app:assemblePhoneCompact :app:assemblePaperCompact`。两种精简测试包和对应的发布包均使用 ARM64 过滤、R8、资源裁剪和原生库压缩。系统安装时会解压这些库，因此下载体积与安装占用的变化不同。仅排除读取代码已由 R8 裁掉的五张查找表，`compact-rules.pro` 在读取类仍被使用时让构建失败。更新依赖后需重新测试 EPUB、PDF 渲染和搜索。
+
+精简包关闭调试标记，构建命令不会自动安装或发布。精简包与相应正式包共用应用标识和构建号。即使签名相同，已安装同一版本精简包的设备也不会通过检查更新收到相同版本的正式包。建议在独立测试设备或模拟器上验证。正式发布仍按 [发布流程](releasing.md) 操作。
+
+在发布前一次检查两版，可用以下命令在项目根目录构建两份精简包并运行各自的单元测试和 Lint。Windows 使用 `.\gradlew.bat` 替换 `./gradlew`。
+
+```sh
+./gradlew -PreaderCompact=true :app:assemblePhoneCompact :app:assemblePaperCompact :app:testPhoneCompactUnitTest :app:testPaperCompactUnitTest :app:lintPhoneCompact :app:lintPaperCompact
+```
+
 ## 模拟器测试
 
 先启动测试模拟器，再明确指定序列号，避免在非测试设备上运行：
