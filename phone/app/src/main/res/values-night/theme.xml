@@ -1,0 +1,5 @@
+<resources>
+    <color name="phone_window">#000000</color>
+    <color name="reader_accent">#0A84FF</color>
+    <bool name="phone_light_bars">false</bool>
+</resources>

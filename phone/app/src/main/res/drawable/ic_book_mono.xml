@@ -1,0 +1,11 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="48dp"
+    android:viewportWidth="576" android:viewportHeight="576">
+    <!-- Raise the artwork by 1.5% of the viewport for optical centering. -->
+    <group android:translateY="-8.64">
+        <!-- Leave the gutter and ribbon open when the launcher supplies a single tint. -->
+        <path android:fillColor="#FFFFFF"
+            android:pathData="M278,181 C232,143 161,132 90,160 Q68,169 68,193 V402 Q68,430 98,423 C172,406 231,415 278,448 Z
+                M298,181 Q328,157 374,148 V252 L402,230 L430,252 V146 Q465,149 486,160 Q508,169 508,193 V402 Q508,430 478,423 C404,406 345,415 298,448 Z" />
+    </group>
+</vector>

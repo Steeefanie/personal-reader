@@ -1,16 +1,18 @@
 # 项目目录与模块边界
 
-工程只维护一个 `app` 模块。标准版和墨水屏版从同一份源码构建，共用 `versionName` 和 `versionCode`。不同的应用标识让两版可以同时安装，各自保存本地数据。
+从 1.1.1 起，标准版在 `phone/` 中单独构建。墨水屏版继续由根工程构建。两版共享核心源码和数据格式，版本号分别维护。不同的应用标识让两版可以同时安装，各自保存本地数据。
 
 ## 版本与目录
 
-| 版本 | 应用标识 | 调试 / 精简测试 / 正式构建类型 |
+| 版本 | 应用标识 | 工程与构建类型 |
 | --- | --- | --- |
-| 标准版 | `top.steeefanie.leafreader.phone` | `phone` / `phoneCompact` / `phoneRelease` |
+| 标准版 1.1.1 | `top.steeefanie.leafreader.phone` | `phone/` 下的 `debug`（后缀 `.testing`）和 `release` |
 | 墨水屏版 | `top.steeefanie.leafreader` | `debug` / `paperCompact` / `release` |
 
-- `app/src/main/` 包含两版共用的阅读、同步和存储代码，以及默认清单与墨水屏资源。标准版的界面代码也在此目录中，由 `BuildConfig.PHONE_EDITION` 选择。两版修改阅读行为时共用同一份实现。
-- `app/src/phone/` 为标准版提供清单、图标、主题和许可文件。标准版的测试与正式构建均复用这些资源。
+- `phone/app/src/main/` 提供标准版界面、导航、清单与资源。`phone/app/build.gradle.kts` 列出复用的解析、排版、字体、阅读状态、Room、同步和更新源码。构建时只把选中的 Kotlin 文件同步到模块的 `build/shared/`，直接引用根工程的二维码 Java 代码和字体索引。
+- `phone/app/src/test/` 和 `phone/app/src/androidTest/` 提供标准版专项测试。测试书只供仪器测试使用。
+- `app/src/main/` 保留共用核心代码、墨水屏版及 1.1.0 标准版实现。
+- `app/src/phone/` 保留 1.1.0 标准版清单、图标、主题和许可。
 - `app/src/preview/` 和 `app/src/paperPreview/` 提供独立的模拟器预览入口。预览接收器和样书生成器仅随预览包编译，使用方法见[界面调试](preview.md)。
 - `app/src/test/` 和 `app/src/androidTest/` 分别提供 JVM 与 Android 仪器测试。
 
@@ -38,7 +40,7 @@ EPUB 继续使用 Readium 解析与 Locator 数据模型，正文显示采用原
 - `work/gradle-home/`：依赖与 Wrapper 缓存，便于离线构建。
 - `work/signing/personal-reader.keystore`：维护者本机固定签名，严格排除 Git 和 Release。
 - `work/validation/v<版本>/` 按版本保留本机验证记录和 R8 映射。公开摘要见 [VALIDATION.md](../VALIDATION.md)。
-- `outputs/<版本>/` 按版本保存两版正式 APK 和同一份校验文件。精简测试包单独放在 `outputs/<版本>/compact/`，不作为 Release 附件。
+- `outputs/<版本>/` 按版本保存当次发布的正式 APK 和同一份校验文件。精简测试包单独放在 `outputs/<版本>/compact/`，不作为 Release 附件。
 - `app/build/`、`build/reports/`、`.gradle/`、`.kotlin/` 为可再生成的构建产物。保留 `build/debug.keystore` 以维持本机开发签名。
 
 ## 清理规则

@@ -1,10 +1,34 @@
 # 开发与验证
 
-## 环境
+## 提交约定
+
+本仓库的 Git 提交标题与正文使用简体中文。类型和范围沿用小写英文，保留必要的代码标识符、版本号和产品名。例如 `fix(phone): 从搜索返回书库时恢复滚动位置`。
+
+## 标准版 1.1.1
+
+使用 JDK 21、Gradle 9.6.0、Android Gradle Plugin 9.4.1、Kotlin Compose 插件 2.4.21、Android SDK 37.1 和 Build Tools 37.0.0。最低 API 31，目标 API 35。`ANDROID_HOME` 指向包含对应平台的 SDK。请保留仓库根目录的 `app/`，供标准版复用核心代码、字体索引和测试夹具。
+
+在仓库根目录执行以下命令。macOS 和 Linux 可将 `.\phone\gradlew.bat` 换成 `./phone/gradlew`。
+
+```powershell
+.\phone\gradlew.bat -p phone :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest :app:lintRelease
+```
+
+调试包使用独立应用标识 `top.steeefanie.leafreader.phone.testing`。以下命令仅用于空白测试模拟器，替换设备序列号后执行。
+
+```powershell
+adb -s emulator-5554 install -r -t phone/app/build/outputs/apk/debug/app-debug.apk
+adb -s emulator-5554 install -r -t phone/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s emulator-5554 shell am instrument -w top.steeefanie.leafreader.phone.testing.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+正式 APK 使用独立的 `release` 类型，签名与校验见[发布说明](releasing.md)。
+
+## 根工程环境（墨水屏版及旧标准版）
 
 JDK 17、Gradle 8.14.3（Wrapper 已包含）、Android Gradle Plugin 8.10.1、Kotlin 2.1.21、Android SDK 35 与 Build Tools 35.0.0。最低运行版本 Android 7.0 / API 24。依赖由 Google Maven、Maven Central 和 JitPack 获取，版本固定在 Gradle 文件中。
 
-## 调试构建
+## 根工程调试构建
 
 ```powershell
 $env:JAVA_HOME = '<JDK 17 目录>'
@@ -18,13 +42,13 @@ $env:ANDROID_HOME = '<Android SDK 目录>'
 
 调试 APK 位于 `app/build/outputs/apk/debug/`；仪器测试包位于 `app/build/outputs/apk/androidTest/debug/`。发布签名需按 [releasing.md](releasing.md) 单独配置。
 
-## ARM64 精简测试包
+## 根工程 ARM64 精简测试包
 
 在 ARM64 真机上测试时可以单独构建精简包。它沿用对应版本的应用 ID 和本机开发签名。覆盖安装前须确认签名一致。保留通用调试包用于其他架构和调试，网页调参仍使用独立预览包。
 
 | 版本 | Windows 构建命令 | APK（相对于 `app/build/outputs/apk/`） |
 | --- | --- | --- |
-| 标准版 | `.\tools\build.ps1 -Compact -Phone` | `phoneCompact/app-phoneCompact.apk` |
+| 标准版 1.1.0 | `.\tools\build.ps1 -Compact -Phone` | `phoneCompact/app-phoneCompact.apk` |
 | 墨水屏版 | `.\tools\build.ps1 -Compact` | `paperCompact/app-paperCompact.apk` |
 
 macOS 和 Linux 可运行 `./gradlew -PreaderCompact=true :app:assemblePhoneCompact :app:assemblePaperCompact`。两种精简测试包和对应的发布包均使用 ARM64 过滤、R8、资源裁剪和原生库压缩。系统安装时会解压这些库，因此下载体积与安装占用的变化不同。仅排除读取代码已由 R8 裁掉的五张查找表，`compact-rules.pro` 在读取类仍被使用时让构建失败。更新依赖后需重新测试 EPUB、PDF 渲染和搜索。
@@ -51,7 +75,7 @@ adb -s emulator-5554 shell am instrument -w top.steeefanie.leafreader.test/andro
 
 ## 数据存储
 
-本地书库、阅读记录、云端状态、删除标记及逐书仅本地设置保存在 Room 数据库中。数据库版本为 5，与正式发布的 1.0.0 一致。手动进度 JSON 为 schemaVersion 1。设备凭证由 Android Keystore 加密保存。
+本地书库、阅读记录、云端状态、删除标记及逐书仅本地设置保存在 Room 数据库中。数据库版本为 5，与正式发布的 1.0.0 一致。进度交换 JSON 为 schemaVersion 1。设备凭证由 Android Keystore 加密保存。
 
 ## 原生 EPUB 的边界
 
