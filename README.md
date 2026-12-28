@@ -1,6 +1,6 @@
-# 图书 · personal-reader
+# 图书
 
-一款支持安卓手机和墨水屏阅读器的本地阅读应用。两版共用 EPUB 和 PDF 阅读引擎，使用简体中文界面。导入无 DRM 的图书后即可离线阅读，也可连接兼容的云盘服务。
+在安卓手机和墨水屏阅读器上阅读 EPUB 和 PDF 图书。两版共用阅读引擎，使用简体中文界面。导入无 DRM 的图书后即可离线阅读，也可连接兼容的云盘服务。
 
 [下载最新正式版](https://github.com/Steeefanie/personal-reader/releases/latest) · [1.1.1 版本说明](docs/releases/v1.1.1.md) · [使用与构建文档](docs/README.md) · [验证记录](VALIDATION.md)
 
