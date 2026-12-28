@@ -2,6 +2,14 @@
 
 **标准版 1.1.1** 面向 Android 12 及以上的 ARM64 手机。Android 7–11 手机和墨水屏设备继续使用 1.1.0。两版共用核心代码，分别构建。
 
+## 按任务查找
+
+- **第一次构建**　先看[两套工程的边界](structure.md)，再按[开发说明](development.md)选择对应的 Gradle 任务。
+- **排查云端同步**　先对照[接口约定](drive-contract-v1.md)，再检查[书库同步](cloud-library-sync.md)和[图书删除](cloud-book-deletion.md)。
+- **准备升级**　先看[发布流程](releasing.md)，再按版本查[验证记录](../VALIDATION.md)。旧版本的结果只适用于对应构建。
+
+## 完整索引
+
 | 文档 | 内容 |
 | --- | --- |
 | [项目结构](structure.md) | 目录职能、模块边界、本机缓存与交付文件 |
